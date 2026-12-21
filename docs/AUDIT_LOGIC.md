@@ -1,0 +1,541 @@
+# Audit business logic (single-call flow)
+
+This is the single source of truth for how this service reaches its answers. Before changing behaviour:
+
+1. Read the section your change touches.
+2. In the same change, update the rule here and add a change-log line.
+
+This service was built on 2026-12-08 as its own project. It shares no code with `audit-ai-backend`: the parts
+that are the same were copied.
+
+## 1. Design intent
+
+- **The audit compares two moments of one asset:**
+  - the tagging photos: the reference, taken when the asset was tagged
+  - the audit photos: taken now, by the auditor
+- **One Gemini call does all the looking.** It gets every photo once and answers every question. There is no
+  sort call and no photo routing.
+- **The verdict is computed in code** from Gemini's answers and the barcode scan. Gemini never decides PASS or
+  FAIL.
+- **FAIL whenever something is wrong,** or when the photos lack what the audit needs: no tag, no asset, only the
+  packaging box, two tag numbers or two objects in one slot.
+- **REVIEW is kept narrow.** It is used only for:
+  - a tag number that is one or two characters off, when one of the two numbers was read from the print
+  - a tagging tag that is visible but cannot be read, when no `TagNumber` was sent
+  - tagging photos that do not show the asset, or do not show where the tag was placed
+  - an asset or a tag position that could not be compared
+- **The tagging photos cannot be retaken.** They come from the tagging record. A message about them never asks
+  for a new upload. It ends with "The tagging record of this asset needs to be corrected."
+- **Messages are full sentences** that a person who has not seen the photos can understand.
+
+## 2. The request
+
+`POST /api/audit-ai`, as JSON (base64 photos) or form-data (files). The server picks by `Content-Type`.
+
+| Field | Required | Rule |
+|---|---|---|
+| `TaggingImages` | yes | 1 or 2 photos |
+| `AuditImages` | yes | 1 to 3 photos |
+| `TagNumber` | no | The registered tag number. Compared in code. Never sent to Gemini. |
+| `AssetName` | no | Adds the `assetname` check (section 11). |
+| `AssetDescription` | no | Only helps Gemini understand `AssetName`. Ignored when `AssetName` is not sent. |
+| `CustomerId` | no | Returned as sent and written to the logs. No rule uses it. |
+
+- Keys are case-insensitive and ignore `_` and `-`. Any other key is ignored (`AuditId`, `AssetId`, flags).
+- Text is put on one line and cut: `AssetName` 200 characters, `AssetDescription` 600, `TagNumber` 60,
+  `CustomerId` 100.
+- **Too many or no photos get HTTP 400** and no audit runs:
+  - `Too many tagging images: 3 uploaded, the limit is 2.`
+  - `Too many audit images: 4 uploaded, the limit is 3.`
+  - `No tagging images uploaded. Upload 1 or 2 photos taken at tagging time.`
+  - `No audit images uploaded. Upload 1 to 3 photos taken at audit time.`
+  - `None of the audit images could be opened. Upload 1 to 3 readable photos taken at audit time.`
+- **Enforced:** `core/models.py`, `services/pipeline.py`. **Pinned:** `tests/test_audit_api.py`.
+
+## 3. Response contract
+
+- **Order:**
+  1. `CustomerId`
+  2. `checks`
+  3. `upload_issues`
+  4. `finalverdict`, `finalverdict_reason`, `msg`, `error`
+  5. `request_id`, `timings_ms`, `llm_usage` (the technical block)
+- **Checks, in order:** `tagnumber`, `tagposition`, `tagtamper`, `assetmatch`, `brandmodel`, `assetcondition`,
+  `assetname`, `recapture`.
+  - `assetname` is in the response only when `AssetName` was sent.
+  - `recapture` is `null` unless the recapture check is switched on.
+- **Every check** has `status` (`PASS`/`FAIL`/`REVIEW`), `tagging`, `audit` and `reason`.
+  - `tagnumber` also has `tagging_source` and `audit_source`: `decoded` (from a scanned barcode), `vision` (read
+    from the print) or `null`. It has `registered` when `TagNumber` was sent.
+  - `assetcondition` has a condition object for each time (`grade`, `condition_score`, `summary`) and
+    `damage_items`.
+  - `assetname` has `registered`: the asset name as sent.
+- **`finalverdict`** is the worst status (FAIL > REVIEW > PASS) across the checks and the extra reasons.
+- **`finalverdict_reason`** lists the key of every check that did not pass. It is preceded by `checks_incomplete`
+  or `reused_photo` when they apply. For a different asset, `assetmatch` comes first among the check keys.
+- **`msg`** carries the reasons, one sentence per problem, in the same order. A sentence that several checks
+  share is shown once. On PASS it is `null`.
+- **Messages never name the tool that read something** (zxing, Gemini, "decoded"). The only place the response
+  says where a number came from is `tagging_source` and `audit_source`.
+- **Output text is plain ASCII**, restricted to the characters the consumer accepts
+  (`OUTPUT_ALLOWED_CHARACTERS_ENABLED`). Messages have no `;` and no quotation marks.
+- **A Gemini processing error is never a verdict.** The checks that depend on the failed call get
+  `status: null`, and:
+  - `finalverdict` is `FAIL`
+  - `finalverdict_reason` is `checks_incomplete`
+  - `msg` says "The audit could not be completed. This is a processing issue, not a problem with the uploaded
+    photos."
+  - `error` holds a short code: the step, then the cause. Example: `AUDIT_CALL_FAILED: API_FAILURE`.
+    - Steps: `AUDIT_CALL_FAILED`, `RECAPTURE_FAILED`.
+    - Causes: `API_FAILURE` (the call failed or timed out), `INVALID_REPLY` (the reply was not usable JSON),
+      `API_LIMIT_PROTECTION` (stopped by the cost protection or the circuit breaker).
+    - The technical text of the error stays in the logs and the debug file.
+  - One exception: when both tags were scanned and the numbers match, `tagnumber` still passes.
+- **Technical block**, in every response:
+  - `request_id`: a made-up id such as `audit-3f9c2a1b`. The same id is in the logs.
+  - `timings_ms`: `prep`, `gemini`, `zxing_wait`, `verdict` and `total`, in milliseconds. `recapture_wait`,
+    `reread` and `final_message` appear only when those steps ran. When a time has only black or blank photos
+    (section 4), only `prep`, `verdict` and `total` appear.
+  - `llm_usage`: `llm_calls`, `input_tokens`, `output_tokens`, and `calls`: one entry per Gemini call with
+    `label`, `input_tokens`, `output_tokens` and `ms`. The labels are `audit`, `final_message`,
+    `recapture_tagging`, `recapture_audit`, `tag_reread_tagging` and `tag_reread_audit`.
+- **Other answers.** When no audit runs, the answer is `{"error": "...", "msg": "..."}`:
+
+  | HTTP | `error` | When |
+  |---|---|---|
+  | 400 | `BAD_REQUEST` | no photos, too many photos, a body that is not JSON or form-data, a broken form-data body |
+  | 413 | `PAYLOAD_TOO_LARGE` | the whole request is larger than `MAX_REQUEST_MB` (25 MB) |
+  | 504 | `AUDIT_TIMEOUT` | the audit took longer than `AUDIT_TIME_LIMIT_SEC` (120 seconds) |
+  | 500 | `INTERNAL_ERROR` | an unexpected error |
+
+- **Health route.** `GET /api/health` answers `{"status": "healthy", "service": "audit-ai-singlecall"}`.
+- **Browser access (CORS).** Set by `CORS_ALLOW_ORIGINS`. `*` (the default) allows every origin. List the real
+  frontend origins in production.
+- **Enforced:** `services/verdict.py`, `services/pipeline.py`, `api/routes.py`. **Pinned:**
+  `tests/test_audit_api.py`.
+
+## 4. Photos
+
+- Photos are numbered by upload order: "audit photo 2" is the second item in `AuditImages`.
+- **Size limits.** Each photo at most `MAX_IMAGE_MB` (10 MB). A larger photo is dropped and listed in
+  `upload_issues`. The whole request at most `MAX_REQUEST_MB` (25 MB).
+- **Unreadable files.** A file that cannot be opened is dropped and listed in `upload_issues`. If a slot has no
+  readable photo left, the request gets HTTP 400.
+- **Resizing.** Photos are turned upright from their EXIF orientation and resized to a longest edge of
+  `IMAGE_MAX_EDGE` (896), JPEG quality `IMAGE_JPEG_QUALITY` (90).
+- **Original files** go only to zxing and the fingerprint. They are never sent to Gemini.
+- **Blank frames.** Black or one-tone frames are not sent to Gemini (`BLANK_IMAGE_GATE_ENABLED`). They are listed
+  in `upload_issues`. When the other photos of that time are usable, the audit runs on them as usual.
+- **A time with only blank photos.** When no photo of the tagging time, or none of the audit time, can be sent
+  (every photo is black or blank, or could not be opened), nothing at that time can be compared:
+  - No Gemini call is made: not the audit call, the recapture check, the tag re-read or the final message. The
+    zxing scan and the reused-photo check do not run either.
+  - The audit is FAIL. Every check in the response (including `assetname` when it was sent, and `recapture` when
+    that check is switched on) gets `FAIL` and the same sentence, so `msg` says it once. The sentences are in
+    "Every message".
+  - Each check shows "Black or blank" for that time and `null` for the other. `assetcondition` has empty
+    condition objects and no damage items. `upload_issues` still lists each photo.
+  - `llm_usage` shows 0 calls.
+- **Reused tagging photo.** An audit photo that is the same picture as a tagging photo means FAIL with
+  `reused_photo`. "Same picture" means the same file (SHA-256) or the same picture re-saved: a 64-bit difference
+  hash at most `REUSED_PHOTO_MAX_DISTANCE` (2) bits apart.
+- **Enforced:** `services/image_prep.py`, `services/image_hash.py`, and for a blank time
+  `services/pipeline.py` (`_blank_slots`) and `services/verdict.py` (`_blank_checks`). **Pinned:**
+  `tests/test_image_prep.py`, `tests/test_audit_api.py`.
+
+## 5. The audit call
+
+- **One call** (`services/single_call.py`, label `audit`) gets every photo that could be opened and is not blank,
+  each with its label ("TAGGING PHOTO 1:"), tagging photos first.
+- **Photo detail level:** `PHOTO_MEDIA_RESOLUTION` (HIGH by default, because the call reads the tag number and
+  judges damage).
+- **Time limit per attempt:** `AUDIT_CALL_TIMEOUT_SEC` (60). Up to `GEMINI_MAX_ATTEMPTS` (3) attempts.
+- **The prompt** (`prompts/md/audit.md`) asks for the reply in three steps, written in this order:
+  1. `photos`: for each photo on its own, what it shows (`asset`, `tag_label`, `packaging` or `nothing`), the
+     object, its colour, and the tag number printed in it.
+  2. `tagging` and `audit`: for each time on its own, the asset, its colour, brand and serial number, photos of
+     another object, the tag and its position, and the condition.
+  3. `comparison`: the two times compared: same asset, same colour, same brand, the label, the tag position, the
+     damage.
+- **Describe first, compare second.** Gemini writes what each photo and each time shows before it compares them.
+  This is the guard against copying an answer of one time onto the other, for example writing the clear tagging
+  number for a blurred audit tag. The prompt also says: a number that cannot be read in a photo is `UNREADABLE`
+  there, even when another photo shows it clearly.
+- **What Gemini is told.** Never the registered tag number. The asset name and description only when `AssetName`
+  was sent (section 11). Without `AssetName` the prompt is the same text for every audit.
+- **Parts added to the prompt:**
+  - `audit_full.md` when `CONDITION_DETAIL_LEVEL=full`: more condition fields.
+  - `audit_packaging_asset.md` when the asset name says the asset itself is a box (section 8).
+  - `audit_record.md` and the asset record when `AssetName` was sent.
+- **Reply checks.** A reply that is not JSON, or has no `photos`, `tagging`, `audit` or `comparison` part (or no
+  `record` part when `AssetName` was sent), is asked for again with a corrective note. Unknown values become safe
+  defaults (`cannot_tell`, `null`, `[]`), never a guess.
+- **No call for a blank time.** When every photo of one time is black or blank, the call is not made (section 4).
+- **Enforced:** `services/single_call.py`, `services/gemini_client.py`. **Pinned:** `tests/test_audit_api.py`,
+  `tests/test_gemini_client.py`.
+
+## 6. Tag number
+
+The number is compared in code (`services/tag_logic.py`). Two readers feed it:
+
+- **decode**: zxing scans every original photo for barcodes, on the server, in the background. Exact.
+- **vision**: the number Gemini read from the print in each photo.
+
+A slot's number comes from the scan when there is one, otherwise from the read.
+
+**A scanned code that is not the tag** (a maker's serial barcode) never decides. When a slot has both a read and
+scanned codes, a scanned code counts only if it matches the read, is at most 2 characters from it, or has the
+same form (same length, digits and letters in the same places). A code set aside in one slot is also set aside in
+the other slot when that slot has no read of its own. A scan equal to `TagNumber` is never set aside.
+
+**The rules, in order:**
+
+1. **Two different tag numbers in one slot: FAIL.** Two values from the same photo are one tag read twice, and
+   two values 1 or 2 characters apart with a read among them are one tag misread: neither counts. The audit slot
+   is checked first.
+2. **Nothing read at audit: FAIL.** The message says whether no tag is visible or the tag could not be read.
+   When no tag is visible in the tagging photos either, it is one combined sentence that asks for a close-up of
+   the tag and says the tagging record needs to be corrected, and `tagging` shows `No tag visible`.
+3. **No tag visible in the tagging photos: FAIL,** also when `TagNumber` was sent.
+4. **With `TagNumber`:** the audit number is compared with it.
+   - Audit matches, tagging matches or is unreadable: PASS.
+   - Audit matches, tagging shows another number: REVIEW.
+   - Audit is 1 or 2 characters off and was read from the print: REVIEW. Otherwise FAIL.
+5. **Without `TagNumber`:** the two slots are compared.
+
+   | Tagging / Audit | same | 1 or 2 characters off | clearly different |
+   |---|---|---|---|
+   | scan / scan | PASS | FAIL | FAIL |
+   | a read on either side | PASS | REVIEW | FAIL |
+
+   - Tagging tag visible but unreadable: REVIEW.
+
+- A read gets two tolerances a scan does not: a miscounted run of zeros (`1000006295` and `10000006295`), and the
+  registered digits printed inside a longer code (`JLHL-DOM40000456` for `40000456`).
+- A tag on the packaging box counts as the tag.
+- **A tag is visible in a slot** when Gemini saw one there, or a tag-like number was found there.
+- **Known gap.** When a tag photo is blurred and nothing was scanned, Gemini can still copy the other time's
+  number onto it. The prompt rule is the only guard for now. Two stronger options are parked: reading each tag
+  photo again alone, and a sharpness check in code.
+- **Enforced:** `services/tag_logic.py`, `services/verdict.py` (`slot_readings`, `tag_visible`). **Pinned:**
+  `tests/test_tag_logic.py`, `tests/test_audit_api.py`.
+
+## 7. Tag position and tag label
+
+The tag checks are kept apart from the asset checks in `services/verdict.py`, so they can later be switched off
+for customers who do not validate tags. There is no such switch today.
+
+- **No tag visible in a slot: FAIL** for both checks, with the message of the tag number check. When neither
+  slot shows a tag, or the audit tag could not be read and the tagging photos show no tag, all three tag checks
+  give the same combined sentence, so `msg` has it once.
+- **A different asset** (section 8) with a different tag number: both checks FAIL with the different-asset
+  sentence. With the same tag number they are judged as usual: the tag itself was moved to another asset.
+
+**Tag position**
+
+- `moved`: FAIL. The message says from where to where, in Gemini's own description of each place.
+- `unchanged`: PASS.
+- The audit photos do not show where the tag is, and the tagging photos do: FAIL. A new audit photo fixes it.
+- The tagging photos do not show where the tag was, and the audit photos do: REVIEW.
+- Neither time shows where the tag is (for example a tag close-up plus a wide shot of a large machine): REVIEW.
+  No upload is asked for, because a new audit photo would still have nothing to be compared with. Such an asset
+  gets REVIEW at every audit until its tagging record has a photo that shows the tag's place.
+- A tag that was on the packaging at one time and is on the asset at the other has moved.
+
+**Tag label**
+
+- `replaced`: FAIL. `tagging` and `audit` then read "Original label, ..." and "Different label, ...".
+- Any tamper sign: FAIL. The signs are a fixed list (`core/constants.py`, `TAMPER_SIGNS`). Any other name Gemini
+  writes is dropped.
+- Otherwise PASS. Normal ageing is not a tamper sign.
+
+**Pinned:** `tests/test_audit_api.py`.
+
+## 8. Same asset
+
+These rules decide `assetmatch`, `brandmodel` and `assetcondition` together, in this order.
+
+1. **Two different objects in one slot: FAIL.** Gemini lists a photo that shows another kind of object than the
+   rest of its slot. The message names the photo and both objects. The audit slot is checked first.
+2. **Only the packaging box: FAIL.** A slot has a photo of packaging and no photo of the asset's own body.
+   - This rests on what each photo shows, not on Gemini's description of the asset, which can be read off the
+     print on a carton.
+   - A box beside the asset is fine, and is not listed as an upload problem.
+   - **An asset that is itself a box.** When `AssetName` has the word box, carton, crate, packaging or package,
+     this rule is off and the prompt tells Gemini that the box is the asset.
+3. **The audit photos do not show the asset: FAIL.**
+4. **The tagging photos do not show the asset** (for example only a tag close-up): REVIEW.
+5. **A different asset: FAIL** for all three checks, with one sentence. Any of these makes it different:
+   - Gemini says `same_asset: different`: a different kind of object, or a clearly different colour, design,
+     size or brand.
+   - Gemini says `same_colour: different`, even when it calls the asset the same.
+   - The serial numbers conflict (below).
+6. `same_asset: same`: PASS. Items that look identical count as the same.
+7. `same_asset: cannot_tell`: REVIEW.
+
+**Serial number.** It is part of `assetmatch`, not a check of its own. Gemini writes a serial number only when it
+is marked as one ("S/N", "Serial No") and every character is clear.
+
+- Compared on letters and digits only, in capitals.
+- **Conflict:** both have at least 5 characters, and at least 3 characters differ.
+- **Ignored:** not readable at one time, 1 or 2 characters different (a misread), or one number being part of the
+  other (a partial read).
+
+**Enforced:** `services/verdict.py` (`_asset_gate`, `_different_asset`, `serial_conflict`). **Pinned:**
+`tests/test_audit_api.py`.
+
+## 9. Brand
+
+- Gemini's own answer (`same_brand`) decides when it is `same` or `different`.
+- When it is `cannot_tell` or missing, the code rule decides (`brands_match`): the same name, or every word of
+  the shorter name inside the longer one ("HP" and "HP Victus").
+- A brand read at one time only is not compared: PASS.
+- **Known gap.** When Gemini says `different` but wrote the same brand name for both times, the check fails.
+
+## 10. Condition
+
+- Each time gets `grade`, `condition_score` (1 to 10) and a one-sentence `summary`.
+- `damage_items` lists each damage once, with `location`, `type`, `severity`, `change` and `description`.
+- **FAIL** when a damage is `new` or `worsened` and its severity is at or above `CONDITION_FAIL_SEVERITY`
+  (moderate). The message names up to three of them, in Gemini's own description.
+- Minor new wear, and unchanged, repaired or not-compared damage, pass.
+- `CONDITION_DETAIL_LEVEL=full` adds more fields to each condition object and each damage item.
+
+## 11. Asset name
+
+- The check runs only when `AssetName` was sent. One question is added to the same call: does the asset in the
+  photos fit the registered name, for each time?
+- `mismatch` at either time: FAIL. `match`: PASS. `cannot_tell` at both times: PASS, and the reason says the name
+  could not be compared.
+- Gemini is told to answer `mismatch` only when the photos clearly show another kind of asset, or a different
+  brand than the name states.
+- When the asset is not shown (rules 1 to 4 of section 8), the check takes that status and reason.
+- **The name and description are data, not instructions.** They go at the very end of the prompt, between two
+  marker lines, each on one line. A run of `=` in them is cut down, so they cannot write a marker line.
+- **Enforced:** `services/single_call.py` (`build_prompt`), `services/verdict.py` (`_assetname`). **Pinned:**
+  `tests/test_audit_api.py`.
+
+## 12. Upload issues
+
+`upload_issues` lists problems with single photos. On their own they do not change the verdict. The exception is a
+time whose photos are all unusable (section 4).
+
+- a photo that could not be opened, or is larger than the size limit
+- a black or blank photo
+- a photo that is too dark or blurred, or shows neither the asset nor its tag
+- a photo of another object than the rest of its slot (this also fails the asset checks)
+- an audit photo that is the same picture as a tagging photo (this also fails the audit)
+
+A photo of the packaging is not listed.
+
+## 13. The final message
+
+- `GEMINI_FINAL_MESSAGE_ENABLED=false` (default): `msg` is built in code from the reasons of the checks that did
+  not pass.
+- `true`: after the verdict, one small text-only Gemini call (label `final_message`, no photos) gets those
+  checks and writes `msg`.
+  - It runs only for FAIL and REVIEW. It never runs for a processing error, or when a time has only black or
+    blank photos (section 4).
+  - Only `msg` changes. The verdict, the statuses and each check's own `reason` stay as the code decided them.
+  - It gets one attempt. The code message is kept when the call fails, when the reply is empty, or when the
+    reply has a number of 4 or more digits that was not in the facts it was given.
+- **Enforced:** `services/final_message.py`. **Pinned:** `tests/test_audit_api.py`.
+
+## 14. Optional calls (all off by default)
+
+- **Recapture** (`RECAPTURE_DETECTION_ENABLED`): one call per slot that looks for a photo of a screen or a
+  printout. With `RECAPTURE_ENFORCE=true` a detection fails the audit. Otherwise it is only logged.
+- **Tag re-read** (`TAG_REREAD_ENABLED`): when the tag number is not settled and a read is involved, one photo
+  per slot is read again alone, and the tag number is decided again.
+- **zxing retry ladder** (`BARCODE_DECODE_ENHANCE_ENABLED`): enhanced copies of a photo are scanned when the
+  normal scan found nothing.
+
+## 15. Gemini protection
+
+Every call goes through `services/gemini_client.py`:
+
+- temperature 0, JSON replies
+- up to `GEMINI_MAX_ATTEMPTS` attempts. A reply that is not usable is retried with a corrective note. A
+  transport error or timeout is retried unchanged, with a longer wait on a rate limit.
+- a time limit per attempt
+- at most `MAX_CONCURRENT_GEMINI_CALLS` calls at once
+- cost protection: `MAX_CALLS_PER_MINUTE`, `MAX_CALLS_PER_HOUR`, `MAX_CALLS_PER_DAY`
+- a circuit breaker: after `CIRCUIT_BREAKER_THRESHOLD` failed calls in a row, calls stop for
+  `CIRCUIT_BREAKER_TIMEOUT_SEC`
+
+The whole audit has its own limit, `AUDIT_TIME_LIMIT_SEC`. zxing is waited for at most `BARCODE_SCAN_WAIT_SEC`
+after the audit call.
+
+## Server settings
+
+The caller sends no flags. Every setting is an environment variable (or a line in `.env`), read in
+`app/core/config.py`.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `GEMINI_API_KEY` | none | Required. |
+| `GEMINI_MODEL_NAME` | `gemini-3.1-flash-lite` | The model of every call. |
+| `AUDIT_CALL_TIMEOUT_SEC` | 60 | Time limit of each attempt of the audit call. |
+| `GEMINI_CALL_TIMEOUT_SEC` | 30 | Time limit of each attempt of every other call. |
+| `GEMINI_MAX_ATTEMPTS` | 3 | Attempts per call. |
+| `GEMINI_MAX_OUTPUT_TOKENS` | 8192 | Upper limit of any reply. |
+| `PHOTO_MEDIA_RESOLUTION` | `HIGH` | Photo detail level of the audit call: LOW, MEDIUM or HIGH. |
+| `MAX_CONCURRENT_GEMINI_CALLS` | 8 | Calls running at once. |
+| `MAX_CALLS_PER_MINUTE` / `_HOUR` / `_DAY` | 2000 / 10000 / 100000 | Cost protection. |
+| `CIRCUIT_BREAKER_THRESHOLD` / `_TIMEOUT_SEC` | 15 / 300 | Circuit breaker. |
+| `GEMINI_FINAL_MESSAGE_ENABLED` | false | Gemini writes `msg` (section 13). |
+| `CORS_ALLOW_ORIGINS` | `*` | Web origins that may call the service. |
+| `MAX_IMAGE_MB` | 10 | Size limit of one photo. |
+| `MAX_REQUEST_MB` | 25 | Size limit of the whole request. 0 = off. |
+| `AUDIT_TIME_LIMIT_SEC` | 120 | The longest one audit may take. 0 = off. |
+| `IMAGE_MAX_EDGE` / `IMAGE_JPEG_QUALITY` | 896 / 90 | Resizing. |
+| `BLANK_IMAGE_GATE_ENABLED` | true | Blank photos are not sent. |
+| `REUSED_PHOTO_CHECK_ENABLED` / `REUSED_PHOTO_MAX_DISTANCE` | true / 2 | Reused tagging photo. |
+| `BARCODE_DECODE_ENABLED` | true | The zxing scan. |
+| `BARCODE_DECODE_ENHANCE_ENABLED` | false | The zxing retry ladder. |
+| `BARCODE_SCAN_WAIT_SEC` / `BARCODE_LADDER_TIME_CAP_SEC` | 5 / 10 | zxing waits. |
+| `TAG_REREAD_ENABLED` | false | The tag re-read. |
+| `RECAPTURE_DETECTION_ENABLED` / `RECAPTURE_ENFORCE` / `RECAPTURE_MIN_CONFIDENCE` | false / false / 0.8 | The recapture check. |
+| `CONDITION_DETAIL_LEVEL` | `trimmed` | `trimmed` or `full`. |
+| `CONDITION_FAIL_SEVERITY` | `moderate` | `minor`, `moderate` or `severe`. |
+| `OUTPUT_ALLOWED_CHARACTERS_ENABLED` | true | Only accepted characters are returned. |
+| `PROMPT_HOT_RELOAD` | false | Prompt files are read again on every call. |
+| `LOG_LEVEL` | `INFO` | |
+| `AUDIT_DEBUG_FILE_ENABLED` | false | One text debug file per audit in `debug/`. Never commit that folder. |
+
+The photo limits (2 tagging, 3 audit) are fixed in `app/core/config.py`, not environment settings.
+
+## Every message
+
+`X`, `Y` and `Z` stand for numbers. Text in braces is Gemini's own sentence or description.
+
+**Tag number**
+
+| Status | Message |
+|---|---|
+| PASS | The tag number is the same in the tagging photos and the audit photos. |
+| PASS | The tag number is the same in the tagging photos and the audit photos, and it matches the registered tag number. |
+| PASS | The tag number in the audit photos matches the registered tag number. The tag in the tagging photos could not be read. |
+| FAIL | The tag number does not match: the tagging photos show X, but the audit photos show Y. |
+| FAIL | The tag number does not match: the registered tag number is X, but the audit photos show Y. |
+| REVIEW | The tag numbers differ by one character: X in the tagging photos and Y in the audit photos. Please check the tag. |
+| REVIEW | The tag number in the audit photos (Y) differs from the registered tag number (X) by one character. Please check the tag. |
+| REVIEW | The tag number in the audit photos matches the registered tag number X, but the tagging photos show Z. Please check the tagging record of this asset. |
+| REVIEW | The tag number in the tagging photos could not be read, so it could not be compared with the tag at audit. |
+| FAIL | No tag is visible in the audit photos. Upload a close-up of the tag. |
+| FAIL | The tag in the audit photos could not be read. Upload a clear close-up of the tag. |
+| FAIL | No tag is visible in the tagging photos, so the tag could not be compared. The tagging record of this asset needs to be corrected. |
+| FAIL | No tag is visible in the tagging photos or in the audit photos. Upload a close-up of the tag. The tagging record of this asset also needs to be corrected. |
+| FAIL | The tag in the audit photos could not be read, and no tag is visible in the tagging photos. Upload a clear close-up of the tag. The tagging record of this asset also needs to be corrected. |
+| FAIL | The audit photos show two different tag numbers (X and Y). Upload photos of one asset only. |
+| FAIL | The tagging photos show two different tag numbers (X and Y). The tagging record of this asset needs to be corrected. |
+
+**Tag position**
+
+| Status | Message |
+|---|---|
+| PASS | The tag is in the same place at tagging and at audit, {place}. |
+| FAIL | The tag has moved since tagging. At tagging it was {place}, and at audit it is {place}. |
+| FAIL | The audit photos do not show where the tag is on the asset. Upload a photo of the asset with the tag visible. |
+| REVIEW | The tagging photos do not show where the tag was placed, so its position could not be compared. |
+| REVIEW | The position of the tag could not be compared, because neither the tagging photos nor the audit photos show where the tag is on the asset. |
+| REVIEW | The position of the tag could not be compared. {sentence} |
+
+**Tag label**
+
+| Status | Message |
+|---|---|
+| PASS | The tag label is the same as at tagging and shows no signs of tampering. |
+| PASS | The tag shows no signs of tampering. |
+| FAIL | The tag label has been replaced since tagging. Signs seen on it: {signs}. {sentence} |
+| FAIL | The tag shows signs of tampering: {signs}. {sentence} |
+
+**Asset** (the same sentence is used for `assetmatch`, `brandmodel` and `assetcondition`)
+
+| Status | Message |
+|---|---|
+| PASS | {sentence}, or: The same asset is shown at tagging and at audit. |
+| FAIL | The audit photos show a different asset from the tagging photos. {sentence} |
+| FAIL | The audit photos show a different asset from the tagging photos. Its colour is {colour} in the tagging photos and {colour} in the audit photos. |
+| FAIL | The audit photos show a different asset from the tagging photos. The serial number is X in the tagging photos and Y in the audit photos. |
+| REVIEW | The photos do not show enough of the asset to confirm that it is the same one. {sentence} |
+| FAIL | The audit photos show only the packaging box, not the asset itself. Upload photos of the asset itself. |
+| FAIL | The tagging photos show only the packaging box, not the asset itself, so the asset could not be compared. The tagging record of this asset needs to be corrected. |
+| FAIL | The audit photos do not show the asset itself. Upload a photo of the asset. |
+| REVIEW | The tagging photos do not show the asset itself, so it could not be compared. |
+| FAIL | The audit photos do not all show the same asset: audit photo 3 shows {object}, while the other photos show {asset}. Upload photos of one asset only. |
+| FAIL | The tagging photos do not all show the same asset: tagging photo 2 shows {object}, while the other photo shows {asset}. The tagging record of this asset needs to be corrected. |
+
+**Brand**
+
+| Status | Message |
+|---|---|
+| PASS | The brand is the same at tagging and at audit. |
+| PASS | The brand could be read only in the tagging photos, so it was not compared. |
+| PASS | No brand could be read on the asset at tagging or at audit. |
+| FAIL | The brand does not match: the tagging photos show X, but the audit photos show Y. |
+
+**Condition**
+
+| Status | Message |
+|---|---|
+| PASS | No new damage since tagging. |
+| PASS | Only minor new wear since tagging: {damage}. |
+| PASS | The new damage since tagging is below the level that fails the audit: {damage}. |
+| FAIL | The asset has new damage since tagging: {damage}. |
+| FAIL | Damage has become worse since tagging: {damage}. |
+
+**Asset name**
+
+| Status | Message |
+|---|---|
+| PASS | The asset in the photos matches the registered asset name (X). |
+| PASS | The registered asset name (X) could not be compared with the photos. |
+| FAIL | The asset in the audit photos does not match the registered asset name (X). {sentence} |
+| FAIL | The asset in the tagging photos and in the audit photos does not match the registered asset name (X). {sentence} |
+
+**Photos and processing**
+
+| Where | Message |
+|---|---|
+| `upload_issues` | Audit photo 2 could not be opened as an image. |
+| `upload_issues` | Audit photo 2 is larger than 10 MB, the size limit. |
+| `upload_issues` | Audit photo 2 is black or blank, so nothing can be seen in it. |
+| `upload_issues` | Audit photo 2 is too dark or blurred, or does not show the asset or its tag. |
+| FAIL (every check) | The tagging photos are black or blank, so nothing can be seen in them. The tagging record of this asset needs to be corrected. |
+| FAIL (every check) | The audit photos are black or blank. Upload new photos of the asset. |
+| FAIL (every check) | The audit photos are black or blank. Upload new photos of the asset. The tagging photos are black or blank too, so the tagging record of this asset also needs to be corrected. |
+| FAIL (`reused_photo`) | Audit photo 1 is the same picture as tagging photo 2. Take a new photo of the asset. |
+| FAIL (`recapture`) | Audit photo 1 looks like a photo of a screen or a printout, not of the asset itself. Take the photo directly of the asset. |
+| `checks_incomplete` | The audit could not be completed. This is a processing issue, not a problem with the uploaded photos. |
+| `checks_incomplete` | The screen photo check could not be completed. This is a processing issue, not a problem with the uploaded photos. |
+
+## Open points
+
+- The tag-copying gap (section 6) and its two parked options.
+- The brand gap (section 9).
+- A look-alike asset of the same colour, design and brand cannot be told apart from the photos alone. The tag
+  number, the serial number and the tag position are the guards.
+- A product barcode scanned in a slot where no tag number could be read counts as a tag number. Together with a
+  scanned tag in another photo of that slot, it reads as two tag numbers.
+- A reply that Gemini wraps in a one-item list is treated as an invalid reply and asked for again.
+- The strict rules (look-alike colour, tagging-photo problems as FAIL, no-tag as FAIL) were chosen for the start
+  and may be softened after testing.
+- Tag checks may later be switched off per customer. No switch exists today.
+- No live Gemini run has been made yet.
+
+## Change log
+
+- 2026-12-21: When neither the tagging photos nor the audit photos show where the tag is on the asset, the tag
+  position check is REVIEW with its own sentence (section 7). Before, it was FAIL and asked for a new audit photo,
+  which could not have fixed it. Found with a large industrial machine: a tag close-up plus a wide shot at both
+  times. The audit-only case (the tagging photos show the place, the audit photos do not) is still FAIL.
+- 2026-12-09: When every photo of the tagging time or of the audit time is black or blank (or could not be
+  opened), no Gemini call is made. The audit fails in code, and every check gives one sentence (section 4). Before,
+  the audit call was made with the other time's photos only, which could end as a false processing issue or a
+  wrong comparison. When both times were blank, no call was made, but the checks failed on a missing tag or asset.
+- 2026-12-09: When no tag is visible in either slot, or the audit tag could not be read and the tagging photos
+  show no tag, the tag number, tag position and tag label checks give one combined sentence. Before, the first
+  case only asked for an audit close-up and the second gave two separate sentences.
+- 2026-12-08: First version. One Gemini call for the whole audit, the verdict in code, the optional final
+  message call, the `assetname` check, the serial number rule, the packaging rules, and the two-tag-numbers rule.

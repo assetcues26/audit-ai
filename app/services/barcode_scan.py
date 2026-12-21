@@ -1,0 +1,105 @@
+"""Background zxing scan of every photo (on our server, no tokens).
+
+- One normal scan per photo, all photos in parallel, started before the Gemini calls.
+- No early stop for the normal scan: it is fast, and a full scan catches two different tags
+  in one slot.
+- The retry ladder (enhanced copies of the photo) runs only when BARCODE_DECODE_ENHANCE_ENABLED
+  is on: only on photos the normal scan missed, slot by slot, stopping as soon as the slot has a
+  tag-like number, and within BARCODE_LADDER_TIME_CAP_SEC.
+Each photo's result is stored on it as soon as that photo finishes, so the pipeline can use
+whatever has been found when it stops waiting.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
+
+from PIL import Image
+
+from app.core import config
+from app.core.constants import SLOTS
+from app.services import barcode_decode as bd
+from app.services.tag_logic import is_tag_like
+
+logger = logging.getLogger("audit")
+
+_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="zxing")
+
+
+def _codes(results) -> list[dict]:
+    codes: list[dict] = []
+    seen: set[str] = set()
+    for result in results or []:
+        text = (getattr(result, "text", "") or "").strip()
+        fmt = bd._normalize_format(getattr(result, "format", ""))
+        if not text or text in seen or fmt not in bd._TRUSTED_FORMATS_NORMALIZED:
+            continue
+        seen.add(text)
+        codes.append({"value": text, "format": fmt})
+    return codes
+
+
+def scan_bytes(raw: bytes, *, ladder: bool = False, deadline: float | None = None) -> list[dict]:
+    """Scan one original photo. ladder=False: the normal scan; ladder=True: enhanced copies only."""
+    if not raw or not bd.decoder_available() or not config.BARCODE_DECODE_ENABLED:
+        return []
+    try:
+        with Image.open(BytesIO(raw)) as image:
+            image.load()
+            if not ladder:
+                return _codes(bd._zxing.read_barcodes(image.convert("RGB")))
+            for variant, kwargs in bd._enhanced_variants(image):
+                if deadline is not None and time.monotonic() > deadline:
+                    break
+                try:
+                    results = bd._zxing.read_barcodes(variant, **kwargs)
+                except Exception:
+                    continue
+                if bd._has_trusted(results):
+                    return _codes(results)
+    except Exception as e:
+        logger.warning(f"zxing scan failed: {e}")
+    return []
+
+
+def _has_tag_number(photos) -> bool:
+    return any(is_tag_like(c["value"]) for p in photos for c in p.codes)
+
+
+async def scan_photos(photos) -> None:
+    """Scan every opened photo; results land on photo.codes as each one finishes."""
+    loop = asyncio.get_running_loop()
+    targets = [p for p in photos if p.opened and p.original]
+    started = time.monotonic()
+
+    async def _plain(photo):
+        photo.codes = await loop.run_in_executor(_EXECUTOR, scan_bytes, photo.original)
+
+    await asyncio.gather(*(_plain(p) for p in targets))
+
+    if config.BARCODE_DECODE_ENHANCE_ENABLED:
+        deadline = time.monotonic() + config.BARCODE_LADDER_TIME_CAP_SEC
+        for slot in SLOTS:
+            slot_photos = [p for p in targets if p.slot == slot]
+            if _has_tag_number(slot_photos):
+                continue
+            for photo in slot_photos:
+                if photo.codes:
+                    continue
+                if time.monotonic() > deadline:
+                    break
+                codes = await loop.run_in_executor(
+                    _EXECUTOR, lambda p=photo: scan_bytes(p.original, ladder=True, deadline=deadline)
+                )
+                if codes:
+                    photo.codes = codes
+                    logger.info(f"{photo.short_id} decoded on the retry ladder")
+                    if _has_tag_number([photo]):
+                        break
+
+    found = {p.short_id: [c["value"] for c in p.codes] for p in targets if p.codes}
+    logger.info(f"zxing done in {int((time.monotonic() - started) * 1000)} ms: {found or 'nothing found'}")

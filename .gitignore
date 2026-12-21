@@ -1,0 +1,15 @@
+# Secrets and local settings
+.env
+
+# Local debug files (one per audit) - never committed
+debug/
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local test outputs
+out*.json

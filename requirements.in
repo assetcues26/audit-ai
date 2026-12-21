@@ -1,0 +1,13 @@
+# Direct dependencies of the audit service.
+# requirements.txt holds the exact version of every library (direct and indirect); regenerate it
+# with the command in README.md (Dependencies) after any change here.
+fastapi
+uvicorn
+python-multipart
+python-dotenv
+google-genai==2.33.0
+pillow==10.4.0
+zxing-cpp==3.1.1
+pydantic==2.14.1
+httpx==0.28.1
+pytest==9.1.1
