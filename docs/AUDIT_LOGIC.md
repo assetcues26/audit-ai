@@ -124,6 +124,15 @@ that are the same were copied.
 - **Resizing.** Photos are turned upright from their EXIF orientation and resized to a longest edge of
   `IMAGE_MAX_EDGE` (896), JPEG quality `IMAGE_JPEG_QUALITY` (90).
 - **Original files** go only to zxing and the fingerprint. They are never sent to Gemini.
+- **Memory.** An opened photo is many times bigger than its file: a phone photo of 12 megapixels needs up to
+  100 MB while it is prepared, also when its file is under 1 MB. So the server limits how many pixels are open at
+  the same time, for all audits together (`ROOM_PIXELS` in `services/photo_memory.py`, 26 megapixels):
+  - Photos are opened together as long as they fit. Five photos of 2304 x 1296 fit, so they never wait for each
+    other. Phone photos of 12 megapixels are prepared, and scanned for barcodes, two at a time.
+  - The barcode scan opens a JPEG in black and white, at full size. It needs about a third of the memory.
+  - A JPEG bigger than the whole room is opened at half width and half height for the copy that goes to Gemini.
+    The barcode scan still uses its full size.
+  - The zxing retry ladder (off by default) is not limited.
 - **Blank frames.** Black or one-tone frames are not sent to Gemini (`BLANK_IMAGE_GATE_ENABLED`). They are listed
   in `upload_issues`. When the other photos of that time are usable, the audit runs on them as usual.
 - **A time with only blank photos.** When no photo of the tagging time, or none of the audit time, can be sent
@@ -139,9 +148,9 @@ that are the same were copied.
 - **Reused tagging photo.** An audit photo that is the same picture as a tagging photo means FAIL with
   `reused_photo`. "Same picture" means the same file (SHA-256) or the same picture re-saved: a 64-bit difference
   hash at most `REUSED_PHOTO_MAX_DISTANCE` (2) bits apart.
-- **Enforced:** `services/image_prep.py`, `services/image_hash.py`, and for a blank time
-  `services/pipeline.py` (`_blank_slots`) and `services/verdict.py` (`_blank_checks`). **Pinned:**
-  `tests/test_image_prep.py`, `tests/test_audit_api.py`.
+- **Enforced:** `services/image_prep.py`, `services/image_hash.py`, `services/photo_memory.py`, and for a blank
+  time `services/pipeline.py` (`_blank_slots`) and `services/verdict.py` (`_blank_checks`). **Pinned:**
+  `tests/test_image_prep.py`, `tests/test_photo_memory.py`, `tests/test_audit_api.py`.
 
 ## 5. The audit call
 
@@ -526,6 +535,10 @@ The photo limits (2 tagging, 3 audit) are fixed in `app/core/config.py`, not env
 
 ## Change log
 
+- 2026-12-28: The pixels that are open at the same time are limited (section 4). Before, all photos were opened
+  together. With 4 phone photos the Render server (512 MB) ran out of memory and restarted in the middle of the
+  audit, and the browser only showed that the service could not be reached. For every photo up to 26 megapixels
+  the picture sent to Gemini is the same as before. No rule, message, prompt or response field changed.
 - 2026-12-21: When neither the tagging photos nor the audit photos show where the tag is on the asset, the tag
   position check is REVIEW with its own sentence (section 7). Before, it was FAIL and asked for a new audit photo,
   which could not have fixed it. Found with a large industrial machine: a tag close-up plus a wide shot at both

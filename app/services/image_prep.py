@@ -16,6 +16,7 @@ from PIL import Image, ImageOps
 from app.core import config
 from app.core.constants import photo_label, photo_name, photo_short_id
 from app.services.image_hash import dhash
+from app.services.photo_memory import ROOM_PIXELS, room_for
 
 logger = logging.getLogger("audit")
 
@@ -113,21 +114,26 @@ def prepare_photo(photo: Photo) -> Photo:
         return photo
     photo.sha256 = hashlib.sha256(raw).hexdigest()
     try:
-        with Image.open(BytesIO(raw)) as opened:
-            opened.load()
-            photo.original_size = opened.size
-            image = ImageOps.exif_transpose(opened)
-            photo.blank_reason = is_frame_unusable(image)
-            photo.fingerprint = dhash(image)
-            if image.mode not in ("RGB", "L"):
-                image = image.convert("RGB")
-            if image.width > config.IMAGE_MAX_EDGE or image.height > config.IMAGE_MAX_EDGE:
-                image = image.copy()
-                image.thumbnail((config.IMAGE_MAX_EDGE, config.IMAGE_MAX_EDGE), Image.Resampling.LANCZOS)
-            with BytesIO() as out:
-                image.save(out, format="JPEG", quality=config.IMAGE_JPEG_QUALITY, optimize=True)
-                photo.jpeg = out.getvalue()
-            photo.resized_size = image.size
+        with Image.open(BytesIO(raw)) as opened:  # reads only the header: the size is known already
+            full_size = opened.size
+            if opened.width * opened.height > ROOM_PIXELS:
+                # JPEG only: a photo bigger than the whole room is opened at half width and height.
+                opened.draft(None, (opened.width // 2, opened.height // 2))
+            with room_for(opened.width * opened.height):
+                opened.load()
+                photo.original_size = full_size
+                ImageOps.exif_transpose(opened, in_place=True)  # turned in place: no second copy in memory
+                image = opened
+                photo.blank_reason = is_frame_unusable(image)
+                photo.fingerprint = dhash(image)
+                if image.mode not in ("RGB", "L"):
+                    image = image.convert("RGB")
+                if image.width > config.IMAGE_MAX_EDGE or image.height > config.IMAGE_MAX_EDGE:
+                    image.thumbnail((config.IMAGE_MAX_EDGE, config.IMAGE_MAX_EDGE), Image.Resampling.LANCZOS)
+                with BytesIO() as out:
+                    image.save(out, format="JPEG", quality=config.IMAGE_JPEG_QUALITY, optimize=True)
+                    photo.jpeg = out.getvalue()
+                photo.resized_size = image.size
     except Exception as e:
         photo.open_error = "not a readable image"
         photo.jpeg = None
