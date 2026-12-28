@@ -106,7 +106,7 @@ def _cap(text: str) -> str:
 
 def _article(obj: str | None) -> str:
     obj = (obj or "an object").strip()
-    if obj.lower().startswith(("a ", "an ", "the ")):
+    if obj.lower().startswith(("a ", "an ", "the ", "another ")):
         return obj
     return ("an " if obj[:1].lower() in "aeiou" else "a ") + obj
 
@@ -217,13 +217,15 @@ def _other_objects(ctx, slot: str) -> tuple[list, list]:
     beside it (a juice carton behind a laptop). Such an entry is set aside when the photo's own
     answer contradicts it: the photo shows an asset, its own main object is the same kind of thing
     as the slot's asset (the same last word), and the listed object is named and is another kind
-    of thing. Every other entry is kept.
+    of thing. A photo that shows nothing useful is set aside too: it cannot show another object, it
+    has its own line in `upload_issues`, and the other photos decide. Every other entry is kept.
     """
     side = ctx.reply[slot] if ctx.reply else {}
     asset_word = _head_word(side.get("asset"))
     kept, set_aside = [], []
     for entry in side.get("other_objects") or []:
         seen = entry["photo"].seen or {}
+        useless = seen.get("shows") == SHOWS_NOTHING
         background = (
             bool(asset_word)
             and seen.get("shows") == SHOWS_ASSET
@@ -231,7 +233,7 @@ def _other_objects(ctx, slot: str) -> tuple[list, list]:
             and entry["object"] != UNNAMED_OBJECT
             and _head_word(entry["object"]) != asset_word
         )
-        (set_aside if background else kept).append(entry)
+        (set_aside if background or useless else kept).append(entry)
     return kept, set_aside
 
 
@@ -266,7 +268,8 @@ def _mixed_message(ctx, slot: str, state: dict) -> str:
     odd = state["others"][0]
     rest = [
         p for p in ctx.photos
-        if p.slot == slot and p.sendable and not any(p is o["photo"] for o in state["others"])
+        if p.slot == slot and p.sendable and p.shows != SHOWS_NOTHING
+        and not any(p is o["photo"] for o in state["others"])
     ]
     text = f"The {slot} photos do not all show the same asset: {odd['photo'].name} shows {_article(odd['object'])}"
     if state["asset"] and rest:

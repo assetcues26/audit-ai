@@ -714,6 +714,75 @@ def test_second_asset_of_the_same_kind_in_one_slot_still_fails(fake_gemini, fake
     assert resp["msg"] == sentence and resp["upload_issues"] == [sentence]
 
 
+def audit_photos_case(fake_gemini, fake_scan, *photo_entries, listed, **reply):
+    """The standard tagging photos and these audit photos. listed: "other_objects" of the audit side,
+    as (photo number, object) pairs."""
+    body = standard_case(
+        fake_gemini, fake_scan, scan=False, photo_entries=[*STANDARD_PHOTOS[:2], *photo_entries],
+        audit={**reply.pop("audit", {}),
+               "other_objects": [{"photo": f"AUDIT PHOTO {n}", "object": obj} for n, obj in listed]},
+        **reply,
+    )
+    return post({**body, "AuditImages": [b64(p) for p in photos(len(photo_entries))]}).json()
+
+
+def useless(number):
+    """An audit photo that shows nothing useful, for example an empty desk."""
+    return photo_entry(f"AUDIT PHOTO {number}", "nothing", "none", None)
+
+
+def useless_note(number):
+    return f"Audit photo {number} is too dark or blurred, or does not show the asset or its tag."
+
+
+def test_photo_that_shows_nothing_is_not_another_object(fake_gemini, fake_scan):
+    """Gemini marks a photo as "nothing" and lists it as another object as well. It only gets its own
+    line in upload_issues, and the other photos decide, however many such photos there are."""
+    resp = audit_photos_case(fake_gemini, fake_scan, photo_entry("AUDIT PHOTO 1"), tag_photo("AUDIT PHOTO 2", TAG),
+                             useless(3), listed=[(3, "none")])
+    assert resp["finalverdict"] == "PASS" and resp["msg"] is None
+    assert all(statuses(resp)[key] == "PASS" for key in SIX_CHECKS)
+    assert resp["upload_issues"] == [useless_note(3)]
+
+    # Two useless photos: the third one shows the asset with its tag, which is enough.
+    resp = audit_photos_case(fake_gemini, fake_scan, photo_entry("AUDIT PHOTO 1", tag=TAG), useless(2), useless(3),
+                             listed=[(2, "none"), (3, "wooden desk")])
+    assert resp["finalverdict"] == "PASS" and resp["msg"] is None
+    assert resp["upload_issues"] == [useless_note(2), useless_note(3)]
+
+
+def test_what_useless_photos_leave_out_still_fails(fake_gemini, fake_scan):
+    no_tag = {"label": "cannot_tell", "position_change": "cannot_tell"}
+    # The only good photo shows the asset, but no tag.
+    resp = audit_photos_case(fake_gemini, fake_scan, photo_entry("AUDIT PHOTO 1"), useless(2), useless(3),
+                             listed=[(2, None), (3, None)], audit=NO_TAG_SIDE, **no_tag)
+    assert resp["finalverdict"] == "FAIL" and resp["finalverdict_reason"] == TAG_CHECKS
+    assert resp["msg"] == NO_AUDIT_TAG
+
+    # No good photo at all.
+    resp = audit_photos_case(fake_gemini, fake_scan, useless(1), useless(2), useless(3),
+                             listed=[(1, None), (2, None), (3, None)], audit={**NO_ASSET, **NO_TAG_SIDE},
+                             same_asset="cannot_tell", same_colour="cannot_tell", same_brand="cannot_tell", **no_tag)
+    assert resp["finalverdict"] == "FAIL" and resp["finalverdict_reason"] == [*TAG_CHECKS, *ASSET_CHECKS]
+    assert resp["msg"] == (
+        f"{NO_AUDIT_TAG} The audit photos do not show the asset itself. Upload a photo of the asset.")
+    assert resp["upload_issues"] == [useless_note(1), useless_note(2), useless_note(3)]
+
+
+def test_really_different_object_still_fails_beside_a_useless_photo(fake_gemini, fake_scan):
+    """Gemini did not name the object: the sentence says "another object". The useless photo is not
+    counted among the photos that show the asset."""
+    resp = audit_photos_case(fake_gemini, fake_scan, photo_entry("AUDIT PHOTO 1", tag=TAG),
+                             photo_entry("AUDIT PHOTO 2", "asset", "office chair", "black"), useless(3),
+                             listed=[(2, None), (3, None)])
+    sentence = (
+        "The audit photos do not all show the same asset: audit photo 2 shows another object, "
+        "while the other photo shows a grey steel 2-door cupboard. Upload photos of one asset only.")
+    assert resp["finalverdict"] == "FAIL" and resp["finalverdict_reason"] == ASSET_CHECKS
+    assert resp["msg"] == sentence
+    assert resp["upload_issues"] == [useless_note(3), sentence]
+
+
 # --- brand -------------------------------------------------------------------------------------
 def brand_check(fake_gemini, fake_scan, t_brand, a_brand, same_brand):
     body = standard_case(fake_gemini, fake_scan, tagging={"brand": t_brand}, audit={"brand": a_brand},

@@ -310,9 +310,14 @@ These rules decide `assetmatch`, `brandmodel` and `assetcondition` together, in 
      - The photo's own main object is the same kind of thing as the slot's asset: the last word of the two
        descriptions is the same ("black laptop" and "black gaming laptop").
      - The listed object is named, and is another kind of thing ("juice carton").
-
-     Every other listed photo is kept and fails as before. What was set aside is written to the `assetmatch`
-     decision line in the logs.
+   - **A photo that shows nothing useful is not another object.** Gemini sometimes marks a photo `nothing` (an
+     empty desk) and also lists it here. Such a photo is set aside too: it only gets its own line in
+     `upload_issues`, and the other photos decide.
+     - The number of such photos does not matter. What the other photos do not show is judged by its own rule: no
+       tag (section 6), or no asset (rules 3 and 4 below).
+   - Every other listed photo is kept and fails. What was set aside is written to the `assetmatch` decision line
+     in the logs.
+   - An object that Gemini lists without a name is called "another object" in the message.
 2. **Only the packaging box: FAIL.** A slot has a photo of packaging and no photo of the asset's own body.
    - This rests on what each photo shows, not on Gemini's description of the asset, which can be read off the
      print on a carton.
@@ -404,7 +409,8 @@ time whose photos are all unusable (section 4).
 
 - a photo that could not be opened, or is larger than the size limit
 - a black or blank photo
-- a photo that is too dark or blurred, or shows neither the asset nor its tag
+- a photo that is too dark or blurred, or shows neither the asset nor its tag (a note only, also when Gemini
+  lists it as another object; section 8)
 - a blurred photo that is still used (a note; sections 6, 7 and 10 say when blur changes a check)
 - a photo of another object than the rest of its slot (this also fails the asset checks)
 - an audit photo that is the same picture as a tagging photo (this also fails the audit)
@@ -620,6 +626,12 @@ The photo limits (2 tagging, 3 audit) are fixed in `app/core/config.py`, not env
 
 ## Change log
 
+- 2026-12-28: A photo that shows nothing useful no longer counts as a photo of another object (section 8, rule 1).
+  Found in a live audit with 5 photos: Gemini marked a photo of an empty desk as `nothing` and also listed it as
+  another object. Before, that one photo failed `assetmatch`, `brandmodel` and `assetcondition`, although the
+  other photos showed the right asset. Now it only gets its line in `upload_issues`. A photo of a really different
+  object still fails. The message for an object without a name now says "shows another object" (before: "shows an
+  another object"). The prompt is unchanged.
 - 2026-12-28: Blurred tagging photos no longer count as proof that there is no tag (sections 6 and 7). When every
   tagging photo is blurred and no tag was seen in them, the tag number check is REVIEW (or is settled by
   `TagNumber`) and the tag position check is REVIEW. Before, the tag checks failed with "No tag is visible in the
