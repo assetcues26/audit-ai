@@ -4,8 +4,9 @@ Rules (docs/AUDIT_LOGIC.md):
 - FAIL when something is wrong, or the photos lack what the audit needs: no tag, no asset, only
   the packaging box, two different tag numbers or two different objects in one slot.
 - REVIEW only for a near-miss tag read, a tagging tag that cannot be read, tagging photos that do
-  not show the asset or the tag's place, tagging photos too blurred to compare the condition, a tag
-  at another spot on the same part of the asset, and a comparison Gemini could not make.
+  not show the asset or the tag's place, tagging photos too blurred to show the tag or to compare
+  the condition, a tag at another spot on the same part of the asset, and a comparison Gemini could
+  not make.
 - A Gemini processing error is never a verdict: the check's status is null, finalverdict is FAIL
   with checks_incomplete, and msg says it is a processing issue.
 - A different asset in the audit photos fails every check that compares the two, with the one
@@ -164,14 +165,32 @@ def slot_readings(ctx: AuditContext, slot: str) -> list[TagReading]:
     return reads
 
 
-def tag_visible(ctx: AuditContext, slot: str) -> bool:
-    """A tag is visible in a slot when the audit call saw one, or a tag-like number was found
+def _tag_seen(ctx: AuditContext, slot: str) -> bool:
+    """A tag was seen in a slot: the audit call saw one, or a tag-like number was found
     (a maker's website QR code does not count)."""
     if ctx.reply and ctx.reply[slot]["tag_visible"]:
         return True
     if any(p.slot == slot and (p.seen or {}).get("tag_number") for p in ctx.photos):
         return True
     return any(is_tag_like(r.value) for r in slot_readings(ctx, slot))
+
+
+def _tag_lost_in_blur(ctx: AuditContext) -> bool:
+    """True when no tag was seen in the tagging photos and every one of them is blurred.
+
+    Blurred photos cannot show that there is no tag (docs/AUDIT_LOGIC.md section 6): the tag then
+    counts as visible but not readable, which is a REVIEW. For the tagging photos only: the auditor
+    can retake the audit photos, and is asked for a close-up of the tag.
+    """
+    sent = [p for p in ctx.photos if p.slot == TAGGING and p.sendable]
+    blurred = bool(sent) and all((p.seen or {}).get("blurred") for p in sent)
+    return blurred and not _tag_seen(ctx, TAGGING)
+
+
+def tag_visible(ctx: AuditContext, slot: str) -> bool:
+    """A tag counts as visible in a slot when one was seen there, or when it can be hidden by the
+    blur of the tagging photos."""
+    return _tag_seen(ctx, slot) or (slot == TAGGING and _tag_lost_in_blur(ctx))
 
 
 def decide_tags(ctx: AuditContext):
@@ -399,7 +418,8 @@ def _tagposition(ctx, decisions) -> dict:
     t_vis, a_vis = tag_visible(ctx, TAGGING), tag_visible(ctx, AUDIT)
     t_pos = reply[TAGGING]["tag_position"] if reply else None
     a_pos = reply[AUDIT]["tag_position"] if reply else None
-    change = reply["position_change"] if reply else None
+    # No tag was seen in the blurred tagging photos: an answer about a move has nothing behind it.
+    change = reply["position_change"] if reply and not _tag_lost_in_blur(ctx) else None
     shown_t = _cap(t_pos) if t_pos else ("Not shown" if t_vis else "No tag visible")
     shown_a = _cap(a_pos) if a_pos else ("Not shown" if a_vis else "No tag visible")
     # A slot with no tag says so, also when the asset is a different one.
@@ -468,8 +488,11 @@ def _tagtamper(ctx, decisions) -> dict:
         return _incomplete_check("audit")
     reply = ctx.reply
     t_vis, a_vis = tag_visible(ctx, TAGGING), tag_visible(ctx, AUDIT)
+    lost_in_blur = _tag_lost_in_blur(ctx)
 
     def shown(slot, visible, which_label=""):
+        if lost_in_blur and slot == TAGGING:
+            return "Not readable"
         cond = reply[slot]["label_condition"] if reply else None
         if which_label:
             # A replaced label: say which label each value describes ("Original label, intact").
@@ -477,7 +500,7 @@ def _tagtamper(ctx, decisions) -> dict:
         return _cap(cond) if cond else ("Tag visible" if visible else "No tag visible")
 
     signs = reply["tamper_signs"] if reply else []
-    label = reply["label"] if reply else None
+    label = reply["label"] if reply and not lost_in_blur else None
     seen = as_sentence(reply["tamper_reason"]) if reply and reply["tamper_reason"] else ""
     names = _and([TAMPER_SIGNS[s] for s in signs])
     replaced = False

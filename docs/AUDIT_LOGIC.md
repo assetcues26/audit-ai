@@ -21,7 +21,8 @@ that are the same were copied.
   packaging box, two tag numbers or two objects in one slot.
 - **REVIEW is kept narrow.** It is used only for:
   - a tag number that is one or two characters off, when one of the two numbers was read from the print
-  - a tagging tag that is visible but cannot be read, when no `TagNumber` was sent
+  - a tagging tag that is visible but cannot be read, when no `TagNumber` was sent. Blurred tagging photos in
+    which no tag was seen count as this too (section 6)
   - tagging photos that do not show the asset, or do not show where the tag was placed
   - tagging photos of the asset that are all blurred, so the condition could not be compared (section 10)
   - a tag that is on the same part of the asset but at another spot on it (section 7)
@@ -209,7 +210,8 @@ the other slot when that slot has no read of its own. A scan equal to `TagNumber
 2. **Nothing read at audit: FAIL.** The message says whether no tag is visible or the tag could not be read.
    When no tag is visible in the tagging photos either, it is one combined sentence that asks for a close-up of
    the tag and says the tagging record needs to be corrected, and `tagging` shows `No tag visible`.
-3. **No tag visible in the tagging photos: FAIL,** also when `TagNumber` was sent.
+3. **No tag visible in the tagging photos: FAIL,** also when `TagNumber` was sent. Blurred tagging photos are the
+   exception (below).
 4. **With `TagNumber`:** the audit number is compared with it.
    - Audit matches, tagging matches or is unreadable: PASS.
    - Audit matches, tagging shows another number: REVIEW.
@@ -227,11 +229,18 @@ the other slot when that slot has no read of its own. A scan equal to `TagNumber
   registered digits printed inside a longer code (`JLHL-DOM40000456` for `40000456`).
 - A tag on the packaging box counts as the tag.
 - **A tag is visible in a slot** when Gemini saw one there, or a tag-like number was found there.
+- **Blurred tagging photos cannot show that there is no tag.** When Gemini calls every tagging photo it got
+  blurred (section 10) and no tag was seen in them, the tag counts as visible but not readable:
+  - Without `TagNumber`: REVIEW, as in rule 5. With `TagNumber`: the audit number is compared with it, as in
+    rule 4.
+  - One tagging photo that is not blurred, and shows no tag, is enough for FAIL (rule 3).
+  - This is for the tagging photos only, because they cannot be retaken. Blurred audit photos without a visible
+    tag are FAIL, and the message asks for a close-up of the tag.
 - **Known gap.** When a tag photo is blurred and nothing was scanned, Gemini can still copy the other time's
   number onto it. The prompt rule is the only guard for now. Two stronger options are parked: reading each tag
   photo again alone, and a sharpness check in code.
-- **Enforced:** `services/tag_logic.py`, `services/verdict.py` (`slot_readings`, `tag_visible`). **Pinned:**
-  `tests/test_tag_logic.py`, `tests/test_audit_api.py`.
+- **Enforced:** `services/tag_logic.py`, `services/verdict.py` (`slot_readings`, `tag_visible`,
+  `_tag_lost_in_blur`). **Pinned:** `tests/test_tag_logic.py`, `tests/test_audit_api.py`.
 
 ## 7. Tag position and tag label
 
@@ -241,6 +250,10 @@ for customers who do not validate tags. There is no such switch today.
 - **No tag visible in a slot: FAIL** for both checks, with the message of the tag number check. When neither
   slot shows a tag, or the audit tag could not be read and the tagging photos show no tag, all three tag checks
   give the same combined sentence, so `msg` has it once.
+- **No tag seen in blurred tagging photos** (section 6): Gemini had no tag to compare with, so its answers about a
+  move or another label are not used.
+  - Tag position: REVIEW, because the tagging photos do not show where the tag was placed.
+  - Tag label: only tamper signs seen in the audit photos fail it. `tagging` shows `Not readable`.
 - **A different asset** (section 8) with a different tag number: both checks FAIL with the different-asset
   sentence. With the same tag number they are judged as usual: the tag itself was moved to another asset.
 
@@ -355,7 +368,8 @@ is marked as one ("S/N", "Serial No") and every character is clear.
 - **Damage that was still seen comes first.** New or worsened damage at or above the fail level fails with the
   damage message, also when the photos are blurred.
 - **Only the status and reason of `assetcondition` change.** `grade`, `condition_score`, `summary` and
-  `damage_items` stay as Gemini wrote them. No other check looks at blur.
+  `damage_items` stay as Gemini wrote them. The only other rule that looks at blur is the one for a tag that was
+  not seen in blurred tagging photos (sections 6 and 7).
 - A photo in which nothing can be made out is `nothing`, not blurred. It keeps its own line in `upload_issues`.
 - **Enforced:** `services/verdict.py` (`_asset_photos_blurred`, `_asset_checks`, `_photo_issues`). **Pinned:**
   `tests/test_audit_api.py`.
@@ -382,7 +396,7 @@ time whose photos are all unusable (section 4).
 - a photo that could not be opened, or is larger than the size limit
 - a black or blank photo
 - a photo that is too dark or blurred, or shows neither the asset nor its tag
-- a blurred photo that is still used (a note; section 10 says when blur changes the condition check)
+- a blurred photo that is still used (a note; sections 6, 7 and 10 say when blur changes a check)
 - a photo of another object than the rest of its slot (this also fails the asset checks)
 - an audit photo that is the same picture as a tagging photo (this also fails the audit)
 - a photo that is the same picture as an earlier photo of its own time (a note only; section 4)
@@ -597,6 +611,12 @@ The photo limits (2 tagging, 3 audit) are fixed in `app/core/config.py`, not env
 
 ## Change log
 
+- 2026-12-28: Blurred tagging photos no longer count as proof that there is no tag (sections 6 and 7). When every
+  tagging photo is blurred and no tag was seen in them, the tag number check is REVIEW (or is settled by
+  `TagNumber`) and the tag position check is REVIEW. Before, the tag checks failed with "No tag is visible in the
+  tagging photos" and asked for the tagging record to be corrected. Found in the live run of 2026-12-24 with a
+  very blurred laptop photo that does have a tag: Gemini answers "no tag" or "a tag that cannot be read" for it,
+  and any small change of the prompt can flip that answer. So the rule is in code, and the prompt is unchanged.
 - 2026-12-24: Seven changes after the test run of 2026-12-23 (32 cases on real photos).
   1. **Tag position.** A tag on the same part of the asset at another spot is a new answer, `shifted`, and gets
      REVIEW (section 7). Before, the prompt called it `moved` and it failed: an audit photo turned on its side

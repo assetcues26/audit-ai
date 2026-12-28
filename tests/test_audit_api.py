@@ -879,6 +879,90 @@ def test_blur_never_hides_a_different_asset(fake_gemini, fake_scan):
     assert resp["checks"]["assetcondition"]["reason"] == f"{DIFFERENT} {NOTEBOOK_REASON}"
 
 
+TAG_NOT_READ = (
+    "The tag number in the tagging photos could not be read, so it could not be compared with the tag at audit.")
+TAG_PLACE_NOT_SHOWN = (
+    "The tagging photos do not show where the tag was placed, so its position could not be compared.")
+
+
+def lost_in_blur(**over):
+    """The reply for a standard audit whose two tagging photos are blurred, with no tag seen in them."""
+    reply = {
+        "photo_entries": entries(
+            T1=photo_entry("TAGGING PHOTO 1", blurred=True), T2=photo_entry("TAGGING PHOTO 2", blurred=True)),
+        "tagging": NO_TAG_SIDE, "position_change": "cannot_tell", "label": "cannot_tell",
+    }
+    return {**reply, **over}
+
+
+def test_no_tag_seen_in_blurred_tagging_photos_is_a_review(fake_gemini, fake_scan):
+    """Blurred photos cannot show that there is no tag: it counts as not readable, never as missing."""
+    body = standard_case(fake_gemini, fake_scan, scan=False, **lost_in_blur())
+    resp = post(body).json()
+    assert resp["finalverdict"] == "REVIEW"
+    assert resp["finalverdict_reason"] == ["tagnumber", "tagposition", "assetcondition"]
+    assert resp["msg"] == f"{TAG_NOT_READ} {TAG_PLACE_NOT_SHOWN} {BLURRED_TAGGING}"
+    assert "upload" not in resp["msg"].lower()
+    number, position, label = (resp["checks"][key] for key in TAG_CHECKS)
+    assert (number["tagging"], number["audit"]) == ("Not readable", TAG)
+    assert position["tagging"] == "Not shown"
+    assert (label["status"], label["tagging"], label["audit"]) == ("PASS", "Not readable", "Intact")
+
+    # With the registered TagNumber the audit tag is compared with it instead.
+    resp = post({**body, "TagNumber": TAG}).json()
+    assert resp["finalverdict"] == "REVIEW" and resp["finalverdict_reason"] == ["tagposition", "assetcondition"]
+    assert resp["checks"]["tagnumber"]["reason"] == (
+        "The tag number in the audit photos matches the registered tag number. "
+        "The tag in the tagging photos could not be read.")
+
+    # The blur never hides a wrong audit tag.
+    resp = post({**body, "TagNumber": "2000999911"}).json()
+    assert resp["finalverdict"] == "FAIL" and resp["checks"]["tagnumber"]["status"] == "FAIL"
+
+
+def test_one_clear_tagging_photo_without_a_tag_still_fails(fake_gemini, fake_scan):
+    """A clear photo does show that there is no tag."""
+    body = standard_case(fake_gemini, fake_scan, scan=False, **lost_in_blur(
+        photo_entries=entries(T1=photo_entry("TAGGING PHOTO 1", blurred=True), T2=photo_entry("TAGGING PHOTO 2"))))
+    resp = post(body).json()
+    assert resp["finalverdict"] == "FAIL" and resp["finalverdict_reason"] == TAG_CHECKS
+    assert resp["msg"] == NO_TAGGING_TAG
+    assert resp["checks"]["tagtamper"]["tagging"] == "No tag visible"
+
+
+def test_no_tag_seen_in_blurred_audit_photos_still_fails(fake_gemini, fake_scan):
+    """The auditor can retake the audit photos, so a missing audit tag always asks for a close-up."""
+    blurred_audit = {
+        "A1": photo_entry("AUDIT PHOTO 1", blurred=True), "A2": photo_entry("AUDIT PHOTO 2", blurred=True)}
+    body = standard_case(fake_gemini, fake_scan, scan=False, photo_entries=entries(**blurred_audit),
+                         audit=NO_TAG_SIDE, position_change="cannot_tell", label="cannot_tell")
+    resp = post(body).json()
+    assert resp["finalverdict"] == "FAIL" and resp["finalverdict_reason"] == [*TAG_CHECKS, "assetcondition"]
+    assert resp["msg"] == f"{NO_AUDIT_TAG} {BLURRED_AUDIT}"
+
+    # Blurred at both times: the auditor is asked for clear photos, and the tagging record is not blamed.
+    body = standard_case(fake_gemini, fake_scan, scan=False, **lost_in_blur(audit=NO_TAG_SIDE, photo_entries=entries(
+        T1=photo_entry("TAGGING PHOTO 1", blurred=True), T2=photo_entry("TAGGING PHOTO 2", blurred=True),
+        **blurred_audit)))
+    resp = post(body).json()
+    assert resp["finalverdict"] == "FAIL" and resp["msg"] == f"{NO_AUDIT_TAG} {BLURRED_AUDIT}"
+
+
+def test_a_move_or_another_label_is_not_judged_from_blurred_tagging_photos(fake_gemini, fake_scan):
+    """Gemini saw no tag at tagging, so what it answers about a move or another label does not count."""
+    for change in ("moved", "shifted", "unchanged"):
+        body = standard_case(
+            fake_gemini, fake_scan, scan=False, **lost_in_blur(position_change=change, label="replaced"))
+        resp = post(body).json()
+        position, label = resp["checks"]["tagposition"], resp["checks"]["tagtamper"]
+        assert (position["status"], position["reason"]) == ("REVIEW", TAG_PLACE_NOT_SHOWN)
+        assert (label["status"], label["reason"]) == ("PASS", "The tag shows no signs of tampering.")
+
+    # Tamper signs are seen in the audit photos, so they still fail.
+    body = standard_case(fake_gemini, fake_scan, scan=False, **lost_in_blur(tamper_signs=["torn_or_cut_edges"]))
+    assert post(body).json()["checks"]["tagtamper"]["status"] == "FAIL"
+
+
 # --- the registered asset name -----------------------------------------------------------------
 MATCH = {"tagging": "match", "audit": "match", "reason": "The photos show a steel cupboard, as the record says."}
 
