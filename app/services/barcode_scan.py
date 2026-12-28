@@ -1,6 +1,7 @@
 """Background zxing scan of every photo (on our server, no tokens).
 
-- One normal scan per photo, all photos in parallel, started before the Gemini calls.
+- One normal scan per photo, all photos in parallel, started before the Gemini calls. Big photos
+  wait until there is room for them in memory (services/photo_memory.py).
 - No early stop for the normal scan: it is fast, and a full scan catches two different tags
   in one slot.
 - The retry ladder (enhanced copies of the photo) runs only when BARCODE_DECODE_ENHANCE_ENABLED
@@ -23,6 +24,7 @@ from PIL import Image
 from app.core import config
 from app.core.constants import SLOTS
 from app.services import barcode_decode as bd
+from app.services.photo_memory import room_for
 from app.services.tag_logic import is_tag_like
 
 logger = logging.getLogger("audit")
@@ -49,9 +51,15 @@ def scan_bytes(raw: bytes, *, ladder: bool = False, deadline: float | None = Non
         return []
     try:
         with Image.open(BytesIO(raw)) as image:
-            image.load()
             if not ladder:
-                return _codes(bd._zxing.read_barcodes(image.convert("RGB")))
+                # A JPEG is opened straight in black and white, at full size: zxing uses no colour,
+                # and it needs about a third of the memory. Other formats are opened as they are.
+                image.draft("L", image.size)
+                grey = image.mode == "L"
+                with room_for(image.width * image.height):
+                    image.load()
+                    return _codes(bd._zxing.read_barcodes(image if grey else image.convert("RGB")))
+            image.load()
             for variant, kwargs in bd._enhanced_variants(image):
                 if deadline is not None and time.monotonic() > deadline:
                     break
