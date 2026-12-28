@@ -27,7 +27,7 @@ from app.core.exceptions import AuditTimeout, RequestError
 from app.core.models import AuditRequest, photo_count_words
 from app.services.barcode_scan import scan_photos
 from app.services.final_message import wants_final_message, write_final_message
-from app.services.image_hash import find_reused_photos
+from app.services.image_hash import find_repeated_photos, find_reused_photos
 from app.services.image_prep import Photo, prepare_photo
 from app.services.recapture import check_recapture, reread_tag
 from app.services.single_call import run_audit_call
@@ -234,6 +234,10 @@ async def _run_audit(req: AuditRequest, audit_id: str, usage: AuditUsage) -> tup
             "reused_photos": [
                 {"audit": a.short_id, "tagging": t.short_id, "distance": d} for a, t, d in ctx.reused
             ],
+            "repeated_photos": [
+                {"photo": later.short_id, "same_as": earlier.short_id, "distance": d}
+                for later, earlier, d in ctx.repeated
+            ],
             "audit_call": _call_debug(ctx.result),
             "recapture": None if ctx.recapture is None else {
                 "calls": [_call_debug(r) for r in ctx.recapture.results],
@@ -259,12 +263,13 @@ async def _run_audit(req: AuditRequest, audit_id: str, usage: AuditUsage) -> tup
 async def _run_calls(
     req: AuditRequest, photos: list[Photo], timings: dict, recapture_on: bool
 ) -> tuple[AuditContext, list]:
-    """Steps 1 to 3 when every time has a photo to send: zxing, the reused-photo check, the audit
-    call (with the recapture check), the tag number and the optional re-read.
+    """Steps 1 to 3 when every time has a photo to send: zxing, the reused-photo and repeated-photo
+    checks, the audit call (with the recapture check), the tag number and the optional re-read.
 
     Returns the context for the verdict, and the re-read calls for the debug file.
     """
     reused = find_reused_photos(photos)
+    repeated = find_repeated_photos(photos)  # the same photo twice in one time: a note only
 
     scan_task = asyncio.create_task(scan_photos(photos))
     recapture_task = asyncio.create_task(check_recapture(photos)) if recapture_on else None
@@ -298,7 +303,7 @@ async def _run_calls(
 
     ctx = AuditContext(
         req=req, photos=photos, result=outcome.result, reply=outcome.reply,
-        recapture=recapture, reused=reused,
+        recapture=recapture, reused=reused, repeated=repeated,
     )
     ctx.tag_decision = decide_tags(ctx)
     reread_results = await _maybe_reread(ctx, timings)

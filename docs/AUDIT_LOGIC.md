@@ -23,6 +23,8 @@ that are the same were copied.
   - a tag number that is one or two characters off, when one of the two numbers was read from the print
   - a tagging tag that is visible but cannot be read, when no `TagNumber` was sent
   - tagging photos that do not show the asset, or do not show where the tag was placed
+  - tagging photos of the asset that are all blurred, so the condition could not be compared (section 10)
+  - a tag that is on the same part of the asset but at another spot on it (section 7)
   - an asset or a tag position that could not be compared
 - **The tagging photos cannot be retaken.** They come from the tagging record. A message about them never asks
   for a new upload. It ends with "The tagging record of this asset needs to be corrected."
@@ -139,6 +141,13 @@ that are the same were copied.
 - **Reused tagging photo.** An audit photo that is the same picture as a tagging photo means FAIL with
   `reused_photo`. "Same picture" means the same file (SHA-256) or the same picture re-saved: a 64-bit difference
   hash at most `REUSED_PHOTO_MAX_DISTANCE` (2) bits apart.
+- **The same photo twice in one time.** A photo that is the same picture as an earlier photo of its own time
+  (two audit photos, or two tagging photos) only gets a note in `upload_issues`.
+  - The verdict does not change, and both photos are still sent to Gemini.
+  - "Same picture" is judged as for a reused tagging photo. `REUSED_PHOTO_CHECK_ENABLED` switches both off.
+  - Black or blank photos are left out: they are already listed as blank. The check does not run when a time
+    has only blank photos.
+  - Two photos taken from exactly the same spot, one right after the other, can also get this note.
 - **Enforced:** `services/image_prep.py`, `services/image_hash.py`, and for a blank time
   `services/pipeline.py` (`_blank_slots`) and `services/verdict.py` (`_blank_checks`). **Pinned:**
   `tests/test_image_prep.py`, `tests/test_audit_api.py`.
@@ -152,7 +161,7 @@ that are the same were copied.
 - **Time limit per attempt:** `AUDIT_CALL_TIMEOUT_SEC` (60). Up to `GEMINI_MAX_ATTEMPTS` (3) attempts.
 - **The prompt** (`prompts/md/audit.md`) asks for the reply in three steps, written in this order:
   1. `photos`: for each photo on its own, what it shows (`asset`, `tag_label`, `packaging` or `nothing`), the
-     object, its colour, and the tag number printed in it.
+     object, its colour, the tag number printed in it, and whether the photo is blurred (section 10).
   2. `tagging` and `audit`: for each time on its own, the asset, its colour, brand and serial number, photos of
      another object, the tag and its position, and the condition.
   3. `comparison`: the two times compared: same asset, same colour, same brand, the label, the tag position, the
@@ -170,6 +179,10 @@ that are the same were copied.
 - **Reply checks.** A reply that is not JSON, or has no `photos`, `tagging`, `audit` or `comparison` part (or no
   `record` part when `AssetName` was sent), is asked for again with a corrective note. Unknown values become safe
   defaults (`cannot_tell`, `null`, `[]`), never a guess.
+- **A value of the wrong kind is read the same way,** and never ends the request with an internal error:
+  - `other_objects` that is not a list (for example `true` or a number) counts as no other objects.
+  - A `condition_score` that is not a usable number becomes `null`.
+  - A photo without a `blurred` answer counts as not blurred.
 - **No call for a blank time.** When every photo of one time is black or blank, the call is not made (section 4).
 - **Enforced:** `services/single_call.py`, `services/gemini_client.py`. **Pinned:** `tests/test_audit_api.py`,
   `tests/test_gemini_client.py`.
@@ -233,7 +246,14 @@ for customers who do not validate tags. There is no such switch today.
 
 **Tag position**
 
-- `moved`: FAIL. The message says from where to where, in Gemini's own description of each place.
+- `moved` (the tag is on another side or part of the asset): FAIL. The message says from where to where, in
+  Gemini's own description of each place.
+- `shifted` (the tag is on the same side or part of the asset, at another spot on it): REVIEW. The message gives
+  both places and asks for the position to be checked.
+  - It is REVIEW and not FAIL because Gemini is not reliable on such small differences, for example left or
+    right on one panel. In the test run of 2026-12-23 an audit photo that was turned on its side was read as a
+    move and failed.
+  - Decided on 2026-12-24 as REVIEW "for now".
 - `unchanged`: PASS.
 - The audit photos do not show where the tag is, and the tagging photos do: FAIL. A new audit photo fixes it.
 - The tagging photos do not show where the tag was, and the audit photos do: REVIEW.
@@ -241,6 +261,10 @@ for customers who do not validate tags. There is no such switch today.
   No upload is asked for, because a new audit photo would still have nothing to be compared with. Such an asset
   gets REVIEW at every audit until its tagging record has a photo that shows the tag's place.
 - A tag that was on the packaging at one time and is on the asset at the other has moved.
+- **Known gap.** A real move within one part (from the left of a laptop's touchpad to the right of it) can
+  still be answered `unchanged`. Gemini reads the place correctly when it sees one time alone, but with both
+  times in front of it, it tends to write the same place for both. This is the same copying as in section 6, and
+  it is parked with it.
 
 **Tag label**
 
@@ -257,6 +281,16 @@ These rules decide `assetmatch`, `brandmodel` and `assetcondition` together, in 
 
 1. **Two different objects in one slot: FAIL.** Gemini lists a photo that shows another kind of object than the
    rest of its slot. The message names the photo and both objects. The audit slot is checked first.
+   - **Something beside or behind the asset is not another object.** The prompt tells Gemini to list a photo
+     only when its main object is the different one.
+   - **Cross-check in code.** A listed photo is set aside when all three hold:
+     - Gemini's own answer for that photo says it shows an asset.
+     - The photo's own main object is the same kind of thing as the slot's asset: the last word of the two
+       descriptions is the same ("black laptop" and "black gaming laptop").
+     - The listed object is named, and is another kind of thing ("juice carton").
+
+     Every other listed photo is kept and fails as before. What was set aside is written to the `assetmatch`
+     decision line in the logs.
 2. **Only the packaging box: FAIL.** A slot has a photo of packaging and no photo of the asset's own body.
    - This rests on what each photo shows, not on Gemini's description of the asset, which can be read off the
      print on a carton.
@@ -290,6 +324,9 @@ is marked as one ("S/N", "Serial No") and every character is clear.
 - When it is `cannot_tell` or missing, the code rule decides (`brands_match`): the same name, or every word of
   the shorter name inside the longer one ("HP" and "HP Victus").
 - A brand read at one time only is not compared: PASS.
+- **The asset tag is never the brand.** A name or logo printed on the tag itself, whether the tag is a sticker,
+  a label or a metal plate, does not count. This includes the name of the company that made the tag. The prompt
+  says so.
 - **Known gap.** When Gemini says `different` but wrote the same brand name for both times, the check fails.
 
 ## 10. Condition
@@ -300,6 +337,28 @@ is marked as one ("S/N", "Serial No") and every character is clear.
   (moderate). The message names up to three of them, in Gemini's own description.
 - Minor new wear, and unchanged, repaired or not-compared damage, pass.
 - `CONDITION_DETAIL_LEVEL=full` adds more fields to each condition object and each damage item.
+
+**Blurred photos**
+
+- Gemini says for each photo whether it is blurred: fine detail such as small print, edges and light scratches
+  cannot be made out. A photo that is only slightly soft, dark or taken from far away is not blurred.
+- **Each blurred photo gets a note in `upload_issues`** (section 12). The note alone changes nothing.
+- **When every photo that shows the asset at one time is blurred,** the condition cannot be judged from that
+  time. One clear photo of the asset is enough.
+
+  | Blurred | `assetcondition` | Why |
+  |---|---|---|
+  | every audit photo of the asset | FAIL, and the message asks for clear photos | the auditor can retake them |
+  | every tagging photo of the asset | REVIEW, with no upload request | tagging photos cannot be retaken |
+  | both | FAIL, with the audit sentence | what the auditor can fix comes first |
+
+- **Damage that was still seen comes first.** New or worsened damage at or above the fail level fails with the
+  damage message, also when the photos are blurred.
+- **Only the status and reason of `assetcondition` change.** `grade`, `condition_score`, `summary` and
+  `damage_items` stay as Gemini wrote them. No other check looks at blur.
+- A photo in which nothing can be made out is `nothing`, not blurred. It keeps its own line in `upload_issues`.
+- **Enforced:** `services/verdict.py` (`_asset_photos_blurred`, `_asset_checks`, `_photo_issues`). **Pinned:**
+  `tests/test_audit_api.py`.
 
 ## 11. Asset name
 
@@ -323,8 +382,10 @@ time whose photos are all unusable (section 4).
 - a photo that could not be opened, or is larger than the size limit
 - a black or blank photo
 - a photo that is too dark or blurred, or shows neither the asset nor its tag
+- a blurred photo that is still used (a note; section 10 says when blur changes the condition check)
 - a photo of another object than the rest of its slot (this also fails the asset checks)
 - an audit photo that is the same picture as a tagging photo (this also fails the audit)
+- a photo that is the same picture as an earlier photo of its own time (a note only; section 4)
 
 A photo of the packaging is not listed.
 
@@ -436,6 +497,7 @@ The photo limits (2 tagging, 3 audit) are fixed in `app/core/config.py`, not env
 |---|---|
 | PASS | The tag is in the same place at tagging and at audit, {place}. |
 | FAIL | The tag has moved since tagging. At tagging it was {place}, and at audit it is {place}. |
+| REVIEW | The tag may have shifted on the same part of the asset since tagging. At tagging it was {place}, and at audit it is {place}. Please check the position of the tag. |
 | FAIL | The audit photos do not show where the tag is on the asset. Upload a photo of the asset with the tag visible. |
 | REVIEW | The tagging photos do not show where the tag was placed, so its position could not be compared. |
 | REVIEW | The position of the tag could not be compared, because neither the tagging photos nor the audit photos show where the tag is on the asset. |
@@ -484,6 +546,8 @@ The photo limits (2 tagging, 3 audit) are fixed in `app/core/config.py`, not env
 | PASS | The new damage since tagging is below the level that fails the audit: {damage}. |
 | FAIL | The asset has new damage since tagging: {damage}. |
 | FAIL | Damage has become worse since tagging: {damage}. |
+| FAIL | The audit photos are blurred, so the condition of the asset could not be checked. Upload clear photos of the asset. |
+| REVIEW | The tagging photos are blurred, so the condition at tagging could not be compared with the condition at audit. |
 
 **Asset name**
 
@@ -502,6 +566,8 @@ The photo limits (2 tagging, 3 audit) are fixed in `app/core/config.py`, not env
 | `upload_issues` | Audit photo 2 is larger than 10 MB, the size limit. |
 | `upload_issues` | Audit photo 2 is black or blank, so nothing can be seen in it. |
 | `upload_issues` | Audit photo 2 is too dark or blurred, or does not show the asset or its tag. |
+| `upload_issues` | Audit photo 1 is blurred, so small details may not be visible. |
+| `upload_issues` | Audit photo 2 is the same picture as audit photo 1. |
 | FAIL (every check) | The tagging photos are black or blank, so nothing can be seen in them. The tagging record of this asset needs to be corrected. |
 | FAIL (every check) | The audit photos are black or blank. Upload new photos of the asset. |
 | FAIL (every check) | The audit photos are black or blank. Upload new photos of the asset. The tagging photos are black or blank too, so the tagging record of this asset also needs to be corrected. |
@@ -513,6 +579,11 @@ The photo limits (2 tagging, 3 audit) are fixed in `app/core/config.py`, not env
 ## Open points
 
 - The tag-copying gap (section 6) and its two parked options.
+- The tag position gap (section 7): a real move within one part of the asset can be answered `unchanged`.
+- When blur changes the condition check (section 10), `grade`, `condition_score` and `summary` still show what
+  Gemini wrote for the blurred photos.
+- REVIEW may later be removed, so that only PASS and FAIL remain. Not decided (2026-12-24).
+- The rules of 2026-12-24 are pinned by unit tests only. They have not been run against Gemini yet.
 - The brand gap (section 9).
 - A look-alike asset of the same colour, design and brand cannot be told apart from the photos alone. The tag
   number, the serial number and the tag position are the guards.
@@ -526,6 +597,23 @@ The photo limits (2 tagging, 3 audit) are fixed in `app/core/config.py`, not env
 
 ## Change log
 
+- 2026-12-24: Seven changes after the test run of 2026-12-23 (32 cases on real photos).
+  1. **Tag position.** A tag on the same part of the asset at another spot is a new answer, `shifted`, and gets
+     REVIEW (section 7). Before, the prompt called it `moved` and it failed: an audit photo turned on its side
+     failed that way. A tag on another part of the asset is still FAIL.
+  2. **Background object.** Something beside or behind the asset is no longer a "photo of another object"
+     (section 8, rule 1): one prompt line, and a cross-check in code against the photo's own answer. Before, a
+     juice carton behind a laptop gave "The audit photos do not all show the same asset".
+  3. **Brand.** The prompt says that a name on the asset tag itself, also on a metal plate and also the tag
+     maker's name, is never the asset's brand (section 9). Before, the name on a tag plate was read as the brand.
+  4. **Blur note.** Gemini says for each photo whether it is blurred, and each blurred photo gets a note in
+     `upload_issues` (sections 10 and 12).
+  5. **Blur in the condition check.** When every photo of the asset at audit is blurred, `assetcondition` is
+     FAIL and asks for clear photos. When every tagging photo of the asset is blurred, it is REVIEW (section 10).
+     Before, a fully blurred audit photo could pass with "No new damage since tagging".
+  6. **Reply guard.** `other_objects` that is not a list, and a `condition_score` that is not a usable number,
+     are read as nothing there (section 5). Before, they ended the request with an internal error (HTTP 500).
+  7. **Same photo twice in one time.** A note in `upload_issues` only (section 4). The verdict does not change.
 - 2026-12-21: When neither the tagging photos nor the audit photos show where the tag is on the asset, the tag
   position check is REVIEW with its own sentence (section 7). Before, it was FAIL and asked for a new audit photo,
   which could not have fixed it. Found with a large industrial machine: a tag close-up plus a wide shot at both

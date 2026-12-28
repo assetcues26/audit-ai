@@ -42,6 +42,26 @@ def test_debug_file_is_written_when_enabled(fake_gemini, fake_scan, monkeypatch,
     assert body["TaggingImages"][0][:200] not in text  # no photo data
 
 
+def test_debug_file_records_the_photo_notes(fake_gemini, fake_scan, monkeypatch, tmp_path):
+    """A photo uploaded twice, a blurred photo and a background object that was set aside can all
+    be traced in the debug file."""
+    monkeypatch.setattr(config, "AUDIT_DEBUG_FILE_ENABLED", True)
+    monkeypatch.setattr(config, "AUDIT_DEBUG_DIR", tmp_path)
+    body = _case(fake_gemini)
+    body["AuditImages"].append(body["AuditImages"][0])
+    fake_gemini.replies["audit"] = audit_reply(
+        [photo_entry("TAGGING PHOTO 1", tag=TAG), photo_entry("AUDIT PHOTO 1", tag=TAG),
+         photo_entry("AUDIT PHOTO 2", tag=TAG, blurred=True)],
+        audit={"other_objects": [{"photo": "AUDIT PHOTO 1", "object": "juice carton"}]},
+    )
+    assert client.post("/api/audit-ai", json=body).status_code == 200
+    record = json.loads(next(tmp_path.rglob("audit-*_*.json")).read_text(encoding="utf-8"))
+    assert record["repeated_photos"] == [{"photo": "A2", "same_as": "A1", "distance": 0}]
+    assert [photo["seen"]["blurred"] for photo in record["photos"]] == [False, False, True]
+    assert "background objects set aside=['A1: juice carton']" in record["decisions"]["assetmatch"]
+    assert "blurred photos=['A2']" in record["decisions"]["assetcondition"]
+
+
 def test_debug_file_is_not_written_when_disabled(fake_gemini, fake_scan, tmp_path, monkeypatch):
     monkeypatch.setattr(config, "AUDIT_DEBUG_DIR", tmp_path)
     client.post("/api/audit-ai", json=_case(fake_gemini))

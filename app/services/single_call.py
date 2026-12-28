@@ -2,7 +2,8 @@
 
 It gets every photo that could be opened and is not blank, each with its label, tagging photos
 first, and one prompt (audit.md). The reply has three parts, written in this order:
-- "photos": what each photo shows on its own, and the tag number printed in it;
+- "photos": what each photo shows on its own, the tag number printed in it, and whether the
+  photo is blurred;
 - "tagging" and "audit": the asset, the tag and the condition at each time, each on its own;
 - "comparison": the two times compared.
 Describing before comparing keeps Gemini from copying an answer of one time onto the other.
@@ -31,6 +32,8 @@ AUDIT_FULL_MAX_OUTPUT_TOKENS = 8192  # GEMINI_MAX_OUTPUT_TOKENS caps every call 
 
 RECORD_START = "=== ASSET RECORD START ==="
 RECORD_END = "=== ASSET RECORD END ==="
+# What a listed photo of another object is called when Gemini did not name the object.
+UNNAMED_OBJECT = "another object"
 
 # An asset whose name says it IS a box, carton or packaging item: a photo of a box is then a photo
 # of the asset. Checked on the asset name only; a description may mention a box in passing.
@@ -127,7 +130,7 @@ def _grade(value) -> str | None:
 def _score(value) -> int | None:
     try:
         number = int(round(float(value)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # OverflowError: a number too large to be a score
         return None
     return min(max(number, 1), 10)
 
@@ -178,17 +181,20 @@ def normalize_reply(data: dict, photos, *, full: bool, with_record: bool) -> dic
             "object": clean_str(entry.get("object"), 60),
             "colour": clean_str(entry.get("colour") or entry.get("color"), 40),
             "tag_number": _tag_number(entry.get("tag_number")),
+            "blurred": _bool(entry.get("blurred")),  # no answer = not blurred
         }
 
     def side(slot):
         raw = data.get(slot) if isinstance(data.get(slot), dict) else {}
         others = []
-        for item in raw.get("other_objects") or []:
+        raw_others = raw.get("other_objects")
+        # Anything but a list (true, a number, one object) counts as no other objects.
+        for item in raw_others if isinstance(raw_others, list) else []:
             if not isinstance(item, dict):
                 continue
             photo = by_label.get(normalize_label(item.get("photo")))
             if photo is not None and photo.slot == slot and not any(photo is o["photo"] for o in others):
-                others.append({"photo": photo, "object": clean_str(item.get("object"), 60) or "another object"})
+                others.append({"photo": photo, "object": clean_str(item.get("object"), 60) or UNNAMED_OBJECT})
         out = {
             "asset_visible": _bool(raw.get("asset_visible")),
             "asset": clean_str(raw.get("asset"), 80),
@@ -266,7 +272,9 @@ def normalize_reply(data: dict, photos, *, full: bool, with_record: bool) -> dic
         "label": label,
         "tamper_signs": signs,
         "tamper_reason": _sentence(compared("tamper_reason")),
-        "position_change": _answer(compared("position_change"), ("unchanged", "moved", "cannot_tell"), "cannot_tell"),
+        "position_change": _answer(
+            compared("position_change"), ("unchanged", "moved", "shifted", "cannot_tell"), "cannot_tell"
+        ),
         "position_reason": _sentence(compared("position_reason")),
         "damage_items": items[:30],
         "record": record,

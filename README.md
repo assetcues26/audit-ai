@@ -9,7 +9,8 @@ asset was **tagged** with photos taken later at **audit**, and reports:
 - whether it is the same asset, with the same brand
 - what changed in the asset's condition
 - whether the asset fits its registered name (only when `AssetName` is sent)
-- upload problems: an unreadable or blank photo, a photo of another object, a reused tagging photo
+- upload problems: an unreadable, blank or blurred photo, a photo of another object, a reused tagging photo, the
+  same photo uploaded twice
 
 It has no database and no cache: every request is analysed from scratch.
 

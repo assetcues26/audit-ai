@@ -444,6 +444,34 @@ def test_tag_position_shown_at_neither_time_is_review(fake_gemini, fake_scan):
     assert "Upload" not in resp["msg"]
 
 
+def test_tag_at_another_spot_on_the_same_part_is_a_review(fake_gemini, fake_scan):
+    body = standard_case(
+        fake_gemini, fake_scan, audit={"tag_position": "On the front of the left door, in the bottom-right corner"},
+        position_change="shifted",
+    )
+    resp = post(body).json()
+    check = resp["checks"]["tagposition"]
+    assert resp["finalverdict"] == "REVIEW" and resp["finalverdict_reason"] == ["tagposition"]
+    assert check["status"] == "REVIEW"
+    assert resp["msg"] == check["reason"] == (
+        "The tag may have shifted on the same part of the asset since tagging. At tagging it was on the front of "
+        "the left door, in the top-left corner, and at audit it is on the front of the left door, in the "
+        "bottom-right corner. Please check the position of the tag.")
+    assert check["tagging"] == "On the front of the left door, in the top-left corner"
+    assert check["audit"] == "On the front of the left door, in the bottom-right corner"
+
+    # When one place is not described, Gemini's own sentence says what it saw.
+    body = standard_case(
+        fake_gemini, fake_scan, audit={"tag_position": None}, position_change="shifted",
+        position_reason="The tag sits lower on the left door at audit than at tagging",
+    )
+    check = post(body).json()["checks"]["tagposition"]
+    assert check["status"] == "REVIEW"
+    assert check["reason"] == (
+        "The tag may have shifted on the same part of the asset since tagging. "
+        "The tag sits lower on the left door at audit than at tagging. Please check the position of the tag.")
+
+
 def test_replaced_label_fails(fake_gemini, fake_scan):
     body = standard_case(
         fake_gemini, fake_scan, label="replaced", tamper_signs=["different_label_stock"],
@@ -650,6 +678,42 @@ def test_two_different_objects_in_the_tagging_photos_fail(fake_gemini, fake_scan
         "The tagging record of this asset needs to be corrected.")
 
 
+def test_object_behind_the_asset_is_not_another_object(fake_gemini, fake_scan):
+    """Gemini lists a photo of the asset because of something that stands behind it. The photo's
+    own answer says its main object is the cupboard, so the entry is set aside."""
+    body = standard_case(
+        fake_gemini, fake_scan,
+        audit={"other_objects": [{"photo": "AUDIT PHOTO 1", "object": "Tropicana juice carton"}]},
+    )
+    resp = post(body).json()
+    assert resp["finalverdict"] == "PASS" and resp["msg"] is None and resp["upload_issues"] == []
+    assert all(statuses(resp)[key] == "PASS" for key in SIX_CHECKS)
+
+    # The same in the tagging photos.
+    body = standard_case(
+        fake_gemini, fake_scan,
+        tagging={"other_objects": [{"photo": "TAGGING PHOTO 2", "object": "office chair"}]},
+    )
+    resp = post(body).json()
+    assert resp["finalverdict"] == "PASS" and resp["upload_issues"] == []
+
+
+def test_second_asset_of_the_same_kind_in_one_slot_still_fails(fake_gemini, fake_scan):
+    """The listed object is the photo's own main object: another cupboard, not something behind it."""
+    body = standard_case(
+        fake_gemini, fake_scan,
+        photo_entries=[*STANDARD_PHOTOS, photo_entry("AUDIT PHOTO 3", "asset", "white wooden cupboard", "white")],
+        audit={"other_objects": [{"photo": "AUDIT PHOTO 3", "object": "white wooden cupboard"}]},
+    )
+    body["AuditImages"].append(b64(make_photo(size=(320, 240))))
+    resp = post(body).json()
+    sentence = (
+        "The audit photos do not all show the same asset: audit photo 3 shows a white wooden cupboard, "
+        "while the other photos show a grey steel 2-door cupboard. Upload photos of one asset only.")
+    assert resp["finalverdict"] == "FAIL" and resp["finalverdict_reason"] == ASSET_CHECKS
+    assert resp["msg"] == sentence and resp["upload_issues"] == [sentence]
+
+
 # --- brand -------------------------------------------------------------------------------------
 def brand_check(fake_gemini, fake_scan, t_brand, a_brand, same_brand):
     body = standard_case(fake_gemini, fake_scan, tagging={"brand": t_brand}, audit={"brand": a_brand},
@@ -736,6 +800,83 @@ def test_full_condition_detail_adds_its_part_to_the_prompt(fake_gemini, fake_sca
     assert resp["checks"]["assetcondition"]["audit"]["missing_parts"] == []
     assert fake_gemini.calls[0]["text"] == load_prompt("audit.md") + "\n\n" + load_prompt("audit_full.md")
     assert fake_gemini.calls[0]["max_output_tokens"] == 8192
+
+
+# --- blurred photos ----------------------------------------------------------------------------
+BLURRED_AUDIT = (
+    "The audit photos are blurred, so the condition of the asset could not be checked. "
+    "Upload clear photos of the asset.")
+BLURRED_TAGGING = (
+    "The tagging photos are blurred, so the condition at tagging could not be compared with the condition at audit.")
+
+
+def test_blurred_photo_is_a_note_and_one_clear_asset_photo_is_enough(fake_gemini, fake_scan):
+    body = standard_case(fake_gemini, fake_scan, photo_entries=[
+        *STANDARD_PHOTOS, photo_entry("AUDIT PHOTO 3", blurred=True)])
+    body["AuditImages"].append(b64(make_photo(size=(320, 240))))
+    resp = post(body).json()
+    assert resp["finalverdict"] == "PASS" and resp["finalverdict_reason"] == [] and resp["msg"] is None
+    assert resp["upload_issues"] == ["Audit photo 3 is blurred, so small details may not be visible."]
+    assert resp["checks"]["assetcondition"]["reason"] == "No new damage since tagging."
+
+
+def test_blurred_tag_close_up_is_only_a_note(fake_gemini, fake_scan):
+    body = standard_case(fake_gemini, fake_scan, photo_entries=entries(
+        A2=photo_entry("AUDIT PHOTO 2", "tag_label", TAG_LABEL, None, TAG, blurred=True)))
+    resp = post(body).json()
+    assert resp["finalverdict"] == "PASS"
+    assert resp["upload_issues"] == ["Audit photo 2 is blurred, so small details may not be visible."]
+
+
+def test_blurred_audit_photos_fail_the_condition_check(fake_gemini, fake_scan):
+    body = standard_case(fake_gemini, fake_scan, photo_entries=entries(A1=photo_entry("AUDIT PHOTO 1", blurred=True)))
+    resp = post(body).json()
+    condition = resp["checks"]["assetcondition"]
+    assert resp["finalverdict"] == "FAIL" and resp["finalverdict_reason"] == ["assetcondition"]
+    assert condition["status"] == "FAIL" and resp["msg"] == condition["reason"] == BLURRED_AUDIT
+    assert resp["upload_issues"] == ["Audit photo 1 is blurred, so small details may not be visible."]
+    # Only the condition check changes, and what Gemini wrote about the condition is still shown.
+    assert all(statuses(resp)[key] == "PASS" for key in SIX_CHECKS if key != "assetcondition")
+    assert condition["audit"] == {
+        "grade": "Good", "condition_score": 8, "summary": "Good condition, light scuffs on the doors."}
+
+
+def test_blurred_tagging_photos_are_a_review_and_never_ask_for_an_upload(fake_gemini, fake_scan):
+    body = standard_case(fake_gemini, fake_scan, photo_entries=entries(T2=photo_entry("TAGGING PHOTO 2", blurred=True)))
+    resp = post(body).json()
+    condition = resp["checks"]["assetcondition"]
+    assert resp["finalverdict"] == "REVIEW" and resp["finalverdict_reason"] == ["assetcondition"]
+    assert condition["status"] == "REVIEW" and resp["msg"] == condition["reason"] == BLURRED_TAGGING
+    assert "upload" not in resp["msg"].lower()
+    assert resp["upload_issues"] == ["Tagging photo 2 is blurred, so small details may not be visible."]
+
+
+def test_both_times_blurred_asks_for_clear_audit_photos(fake_gemini, fake_scan):
+    body = standard_case(fake_gemini, fake_scan, photo_entries=entries(
+        T2=photo_entry("TAGGING PHOTO 2", blurred=True), A1=photo_entry("AUDIT PHOTO 1", blurred=True)))
+    resp = post(body).json()
+    assert resp["finalverdict"] == "FAIL" and resp["msg"] == BLURRED_AUDIT
+
+
+def test_new_damage_seen_in_blurred_photos_fails_as_damage(fake_gemini, fake_scan):
+    body = standard_case(
+        fake_gemini, fake_scan, photo_entries=entries(A1=photo_entry("AUDIT PHOTO 1", blurred=True)),
+        damage_items=[damage("front door, lower half", "dent", "moderate", "new", "a large dent on the front door")],
+    )
+    check = post(body).json()["checks"]["assetcondition"]
+    assert check["status"] == "FAIL"
+    assert check["reason"] == "The asset has new damage since tagging: a large dent on the front door."
+
+
+def test_blur_never_hides_a_different_asset(fake_gemini, fake_scan):
+    """A different asset keeps its own sentence: blur is only looked at when the asset is the same one."""
+    body = standard_case(
+        fake_gemini, fake_scan, photo_entries=entries(A1=photo_entry("AUDIT PHOTO 1", blurred=True)),
+        same_asset="different", same_asset_reason=NOTEBOOK_REASON,
+    )
+    resp = post(body).json()
+    assert resp["finalverdict_reason"] == ASSET_CHECKS
+    assert resp["checks"]["assetcondition"]["reason"] == f"{DIFFERENT} {NOTEBOOK_REASON}"
 
 
 # --- the registered asset name -----------------------------------------------------------------
@@ -937,6 +1078,25 @@ def test_tagging_photo_uploaded_again_as_an_audit_photo_fails(fake_gemini, fake_
     assert resp["msg"] == sentence and resp["upload_issues"] == [sentence]
 
 
+def test_same_photo_twice_in_one_set_is_only_a_note(fake_gemini, fake_scan):
+    body = standard_case(fake_gemini, fake_scan, photo_entries=[*STANDARD_PHOTOS, photo_entry("AUDIT PHOTO 3")])
+    body["AuditImages"].append(body["AuditImages"][0])
+    resp = post(body).json()
+    assert resp["finalverdict"] == "PASS" and resp["finalverdict_reason"] == [] and resp["msg"] is None
+    assert resp["upload_issues"] == ["Audit photo 3 is the same picture as audit photo 1."]
+    # Both copies are still sent to Gemini.
+    assert fake_gemini.calls[0]["image_labels"] == [
+        "TAGGING PHOTO 1", "TAGGING PHOTO 2", "AUDIT PHOTO 1", "AUDIT PHOTO 2", "AUDIT PHOTO 3"]
+
+
+def test_same_photo_twice_note_follows_the_reused_photo_switch(fake_gemini, fake_scan, monkeypatch):
+    monkeypatch.setattr(config, "REUSED_PHOTO_CHECK_ENABLED", False)
+    body = standard_case(fake_gemini, fake_scan, photo_entries=[*STANDARD_PHOTOS, photo_entry("AUDIT PHOTO 3")])
+    body["AuditImages"].append(body["AuditImages"][0])
+    resp = post(body).json()
+    assert resp["finalverdict"] == "PASS" and resp["upload_issues"] == []
+
+
 # --- Gemini failures ---------------------------------------------------------------------------
 def test_failed_audit_call_is_never_a_verdict(fake_gemini, fake_scan):
     body = standard_case(fake_gemini, fake_scan, scan=False)
@@ -975,6 +1135,23 @@ def test_reply_that_never_has_every_part_is_an_invalid_reply(fake_gemini, fake_s
     resp = post(body).json()
     assert resp["error"] == "AUDIT_CALL_FAILED: INVALID_REPLY"
     assert resp["finalverdict_reason"] == ["checks_incomplete"]
+
+
+def test_value_of_the_wrong_kind_in_the_reply_never_breaks_the_audit(fake_gemini, fake_scan):
+    """A list answered as true or as a number, and a score that is not a usable number, are read
+    as nothing there. They must never end the request with an internal error."""
+    body = standard_case(
+        fake_gemini, fake_scan,
+        tagging={"other_objects": True, "condition_score": float("inf")},
+        audit={"other_objects": 3, "condition_score": "ten"},
+    )
+    r = post(body)
+    assert r.status_code == 200
+    resp = r.json()
+    assert resp["finalverdict"] == "PASS" and resp["error"] is None and resp["upload_issues"] == []
+    condition = resp["checks"]["assetcondition"]
+    assert condition["tagging"]["condition_score"] is None and condition["audit"]["condition_score"] is None
+    assert condition["tagging"]["grade"] == "Good"  # the rest of the condition is kept
 
 
 def test_text_from_gemini_is_returned_as_plain_ascii(fake_gemini, fake_scan):

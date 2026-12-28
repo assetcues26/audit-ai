@@ -59,6 +59,10 @@ visible in this photo.
   unless every character of it can be read here too.
 - If more than one asset tag is visible in the photo, read the one on the main object.
 
+"blurred" - true only when THIS photo is so blurred or out of focus (a shaken camera, movement,
+wrong focus) that fine detail such as small print, edges and light scratches cannot be made out.
+A photo that is only slightly soft, dark, or taken from far away is NOT blurred: false.
+
 STEP 2 - EACH TIME ("tagging" and "audit")
 
 For each time, from the photos of that time only:
@@ -74,10 +78,11 @@ The asset:
   the asset's own body, or null.
   Counts: a maker's nameplate or rating plate; a brand name or logo printed, moulded, etched or
   badged on the asset.
-  Does NOT count (return null): the owner's asset tag sticker ("PROPERTY OF ...", an inventory
-  number, the owner's company logo); painted operational text; safety notices; signage around the
-  asset; a brand on some other object in the photo; a brand printed only on the packaging. Never
-  guess a brand from the shape of the object or its setting.
+  Does NOT count (return null): the asset tag itself, whether it is a sticker, a label or a metal
+  plate, and any name or logo printed on it ("PROPERTY OF ...", an inventory number, the owner's
+  company logo, the name of the company that made the tag); painted operational text; safety
+  notices; signage around the asset; a brand on some other object in the photo; a brand printed
+  only on the packaging. Never guess a brand from the shape of the object or its setting.
 - "serial_number": the manufacturer's serial number, exactly as printed on the asset's own body or
   on its maker's plate. Write it only when it is marked as a serial number ("S/N", "SN", "Serial
   No") and EVERY character of it is clear and complete; otherwise null. It is never the asset tag
@@ -86,8 +91,10 @@ The asset:
   object from the asset in the other photos of the same time (an office chair among photos of a
   cupboard), list that photo: [{"photo": "AUDIT PHOTO 3", "object": "office chair"}]. The same
   object from another side, distance or angle, a close-up that could belong to it, its tag label and
-  its packaging are NOT different objects. When the photos of one time show two different kinds of
-  object, describe as the asset the one that most photos of that time show.
+  its packaging are NOT different objects. Something that is only beside, behind or on top of the
+  asset in a photo of the asset (a carton behind a laptop) is NOT a different object either: list a
+  photo only when its MAIN object is the different one. When the photos of one time show two
+  different kinds of object, describe as the asset the one that most photos of that time show.
 
 The tag:
 - "tag_visible": is an asset tag visible in any photo of that time?
@@ -165,12 +172,14 @@ field names, quotation marks or semicolons in them.
    the right of the touchpad."
    "position_change": the tag's place on the asset at the two times:
    - "unchanged": the tag is in the same place on the asset.
-   - "moved": the tag is clearly on a different side or part of the asset, or clearly displaced on
-     the same panel. A tag that was on the packaging at one time and is on the asset itself at the
-     other has moved.
+   - "moved": the tag is clearly on a different side or part of the asset. A tag that was on the
+     packaging at one time and is on the asset itself at the other has moved.
+   - "shifted": the tag is on the same side or part of the asset, but clearly at a different spot
+     on it (the top-left corner of a door at one time, the bottom-right corner of the same door at
+     the other).
    - "cannot_tell": the photos of one time do not show where the tag is on the asset.
-   A different camera angle, distance or zoom is NOT a move: judge the tag's place on the asset,
-   not its place in the photo.
+   A different camera angle, distance or zoom is NOT a move or a shift: judge the tag's place on
+   the asset, not its place in the photo.
 
 4. The damage.
    "damage_items": every visible damage on the asset, each damage listed ONCE across both times:
@@ -197,7 +206,7 @@ field names, quotation marks or semicolons in them.
 Return JSON only, with the keys in this order:
 {
   "photos": [
-    {"photo": "TAGGING PHOTO 1", "shows": "asset", "object": "grey steel cupboard", "colour": "grey", "tag_number": "..."}
+    {"photo": "TAGGING PHOTO 1", "shows": "asset", "object": "grey steel cupboard", "colour": "grey", "tag_number": "...", "blurred": false}
   ],
   "tagging": {
     "asset_visible": true, "asset": "...", "colour": "...", "brand": null, "serial_number": null, "other_objects": [],

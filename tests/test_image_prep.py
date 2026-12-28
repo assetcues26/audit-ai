@@ -6,7 +6,7 @@ from PIL import Image
 
 from app.core import config
 from app.core.constants import AUDIT, TAGGING
-from app.services.image_hash import find_reused_photos
+from app.services.image_hash import find_repeated_photos, find_reused_photos
 from app.services.image_prep import Photo, prepare_photo
 from tests.conftest import make_photo
 
@@ -67,3 +67,31 @@ def test_reused_photo_check_can_be_switched_off(monkeypatch):
     data = make_photo(size=(320, 240))
     monkeypatch.setattr(config, "REUSED_PHOTO_CHECK_ENABLED", False)
     assert find_reused_photos([prepared(data, TAGGING, 1), prepared(data, AUDIT, 1)]) == []
+
+
+def test_photo_uploaded_twice_in_one_set_is_found_even_after_re_saving():
+    original = make_photo(size=(640, 480), shapes_seed=3)
+    resaved = BytesIO()
+    Image.open(BytesIO(original)).save(resaved, format="JPEG", quality=60)
+    photos = [
+        prepared(original, TAGGING, 1),  # the same picture at the other time: the reused-photo check's job
+        prepared(make_photo(size=(640, 480), shapes_seed=4), AUDIT, 1),
+        prepared(original, AUDIT, 2),
+        prepared(resaved.getvalue(), AUDIT, 3),  # audit photo 2 again, re-saved
+    ]
+    found = find_repeated_photos(photos)
+    assert [(later.short_id, earlier.short_id) for later, earlier, _ in found] == [("A3", "A2")]
+
+
+def test_blank_photos_are_not_reported_as_the_same_picture():
+    black = make_photo(color=(0, 0, 0))
+    assert find_repeated_photos([prepared(black, AUDIT, 1), prepared(black, AUDIT, 2)]) == []
+
+
+def test_repeated_photo_check_follows_the_reused_photo_switch(monkeypatch):
+    data = make_photo(size=(320, 240))
+    photos = [prepared(data, TAGGING, 1), prepared(data, TAGGING, 2)]
+    assert [(later.short_id, earlier.short_id, d) for later, earlier, d in find_repeated_photos(photos)] == [
+        ("T2", "T1", 0)]
+    monkeypatch.setattr(config, "REUSED_PHOTO_CHECK_ENABLED", False)
+    assert find_repeated_photos(photos) == []

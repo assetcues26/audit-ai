@@ -148,9 +148,13 @@ SAME_ASSET_REASON = (
 )
 
 
-def photo_entry(label, shows="asset", obj=CUPBOARD, colour="grey", tag=None):
-    """One entry of the reply's "photos" list. tag: the number read in it, "UNREADABLE", or None."""
-    return {"photo": label, "shows": shows, "object": obj, "colour": colour, "tag_number": tag}
+def photo_entry(label, shows="asset", obj=CUPBOARD, colour="grey", tag=None, blurred=None):
+    """One entry of the reply's "photos" list. tag: the number read in it, "UNREADABLE", or None.
+    blurred: the "blurred" answer; left out of the entry when None (it then counts as not blurred)."""
+    entry = {"photo": label, "shows": shows, "object": obj, "colour": colour, "tag_number": tag}
+    if blurred is not None:
+        entry["blurred"] = blurred
+    return entry
 
 
 def side(**over):

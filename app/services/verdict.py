@@ -4,7 +4,8 @@ Rules (docs/AUDIT_LOGIC.md):
 - FAIL when something is wrong, or the photos lack what the audit needs: no tag, no asset, only
   the packaging box, two different tag numbers or two different objects in one slot.
 - REVIEW only for a near-miss tag read, a tagging tag that cannot be read, tagging photos that do
-  not show the asset or the tag's place, and a comparison Gemini could not make.
+  not show the asset or the tag's place, tagging photos too blurred to compare the condition, a tag
+  at another spot on the same part of the asset, and a comparison Gemini could not make.
 - A Gemini processing error is never a verdict: the check's status is null, finalverdict is FAIL
   with checks_incomplete, and msg says it is a processing issue.
 - A different asset in the audit photos fails every check that compares the two, with the one
@@ -30,7 +31,7 @@ from app.core.constants import (
     REASON_REUSED_PHOTO, REVIEW, SEVERITY_RANK, SHOWS_ASSET, SHOWS_NOTHING, SHOWS_PACKAGING,
     TAGGING, TAMPER_SIGNS, worst_status,
 )
-from app.services.single_call import asset_is_packaging
+from app.services.single_call import UNNAMED_OBJECT, asset_is_packaging
 from app.services.tag_logic import (
     AUDIT_TAG_UNREADABLE_NO_TAGGING_TAG, DECODE, NO_AUDIT_TAG, NO_TAG_EITHER, NO_TAGGING_TAG, VISION,
     TagReading, decide_tag_number, edit_distance, is_tag_like, reading_source,
@@ -50,7 +51,17 @@ TAGGING_BOX_ONLY = (
     + TAGGING_RECORD
 )
 DIFFERENT_ASSET = "The audit photos show a different asset from the tagging photos."
-INCOMPLETE = "The {what} could not be completed. This is a processing issue, not a problem with the uploaded photos."
+# Every photo that shows the asset at one time is blurred (docs/AUDIT_LOGIC.md section 10). The
+# auditor can retake the audit photos, so that sentence asks for it; the tagging photos cannot be
+# retaken.
+BLURRED_AUDIT = (
+    "The audit photos are blurred, so the condition of the asset could not be checked. "
+    "Upload clear photos of the asset."
+)
+BLURRED_TAGGING = (
+    "The tagging photos are blurred, so the condition at tagging could not be compared with the condition at audit."
+)
+INCOMPLETE ="The {what} could not be completed. This is a processing issue, not a problem with the uploaded photos."
 # A time whose photos are all black or blank (docs/AUDIT_LOGIC.md section 4): every check gives one
 # of these sentences.
 BLANK_TAGGING = "The tagging photos are black or blank, so nothing can be seen in them. " + TAGGING_RECORD
@@ -80,6 +91,7 @@ class AuditContext:
     reply: dict | None = None  # the normalized reply of the audit call
     recapture: object = None  # RecaptureOutcome, or None when the recapture check is off
     reused: list = field(default_factory=list)
+    repeated: list = field(default_factory=list)  # the same photo twice in one time: a note only
     reread: dict = field(default_factory=dict)  # slot -> [TagReading]
     tag_decision: object = None
     # The times whose photos are all black or blank. When any is listed, no Gemini call was made.
@@ -173,6 +185,44 @@ def decide_tags(ctx: AuditContext):
 
 
 # --- what a slot's photos show ----------------------------------------------------------------
+def _head_word(text) -> str:
+    """The last word of an object phrase, in small letters: "black gaming laptop" gives "laptop"."""
+    words = re.findall(r"[a-z0-9]+", str(text or "").lower())
+    return words[-1] if words else ""
+
+
+def _other_objects(ctx, slot: str) -> tuple[list, list]:
+    """The photos of a slot that Gemini listed as showing another object: (kept, set aside).
+
+    Gemini sometimes lists a photo of the asset because of something that only stands behind or
+    beside it (a juice carton behind a laptop). Such an entry is set aside when the photo's own
+    answer contradicts it: the photo shows an asset, its own main object is the same kind of thing
+    as the slot's asset (the same last word), and the listed object is named and is another kind
+    of thing. Every other entry is kept.
+    """
+    side = ctx.reply[slot] if ctx.reply else {}
+    asset_word = _head_word(side.get("asset"))
+    kept, set_aside = [], []
+    for entry in side.get("other_objects") or []:
+        seen = entry["photo"].seen or {}
+        background = (
+            bool(asset_word)
+            and seen.get("shows") == SHOWS_ASSET
+            and _head_word(seen.get("object")) == asset_word
+            and entry["object"] != UNNAMED_OBJECT
+            and _head_word(entry["object"]) != asset_word
+        )
+        (set_aside if background else kept).append(entry)
+    return kept, set_aside
+
+
+def _asset_photos_blurred(ctx, slot: str) -> bool:
+    """True when every photo of a slot that shows the asset is blurred. One clear photo of the
+    asset is enough to judge its condition."""
+    shown = [p for p in ctx.photos if p.slot == slot and p.sendable and p.shows == SHOWS_ASSET]
+    return bool(shown) and all((p.seen or {}).get("blurred") for p in shown)
+
+
 def _slot_state(ctx, slot: str) -> dict:
     """The asset side of one slot: is the asset visible, is it only the box, are there photos
     of another object."""
@@ -187,7 +237,7 @@ def _slot_state(ctx, slot: str) -> dict:
     return {
         "box_only": box_only,
         "visible": bool(side.get("asset_visible")) and not box_only,
-        "others": side.get("other_objects") or [],
+        "others": _other_objects(ctx, slot)[0],
         "asset": side.get("asset"),
     }
 
@@ -366,6 +416,19 @@ def _tagposition(ctx, decisions) -> dict:
         else:
             detail = as_sentence(reply["position_reason"]) or ""
         reason = f"The tag has moved since tagging. {detail}".strip()
+    elif change == "shifted":
+        # The same side or part of the asset, another spot on it. Gemini is not reliable enough on
+        # such small differences (left or right on one panel) to fail the audit: a person checks.
+        status = REVIEW
+        if t_pos and a_pos:
+            detail = f"At tagging it was {_at(t_pos)}, and at audit it is {_at(a_pos)}."
+        else:
+            detail = as_sentence(reply["position_reason"]) or ""
+        reason = " ".join(part for part in (
+            "The tag may have shifted on the same part of the asset since tagging.",
+            detail,
+            "Please check the position of the tag.",
+        ) if part)
     elif change == "unchanged":
         status = PASS
         place = a_pos or t_pos
@@ -565,9 +628,16 @@ def _asset_checks(ctx, decisions) -> dict:
             "The photos do not show enough of the asset to confirm that it is the same one. "
             + (as_sentence(reply["same_asset_reason"]) or "")
         )
+    # Photos Gemini listed as another object although their own main object is the asset.
+    set_aside = [
+        f"{entry['photo'].short_id}: {entry['object']}"
+        for slot in (TAGGING, AUDIT) for entry in _other_objects(ctx, slot)[1]
+    ]
+    background = f" background objects set aside={set_aside}" if set_aside else ""
     decisions["assetmatch"] = (
         f"same_asset={reply['same_asset'] if reply else None} same_colour={reply['same_colour'] if reply else None} "
-        f"serial tagging={t_side.get('serial_number')} audit={a_side.get('serial_number')} gate={gate} -> {status}{marker}"
+        f"serial tagging={t_side.get('serial_number')} audit={a_side.get('serial_number')} "
+        f"gate={gate}{background} -> {status}{marker}"
     )
     out["assetmatch"] = _check(status, t_asset, a_asset, reason)
 
@@ -620,6 +690,13 @@ def _asset_checks(ctx, decisions) -> dict:
         if worse:
             parts.append("Damage has become worse since tagging: " + _and([_damage_phrase(i) for i in worse[:3]]) + ".")
         reason = " ".join(parts)
+    elif _asset_photos_blurred(ctx, AUDIT):
+        # Damage that was still seen fails above. Without it, blurred audit photos cannot show
+        # that the asset is undamaged. The auditor can retake them: FAIL with an upload request.
+        status, reason = FAIL, BLURRED_AUDIT
+    elif _asset_photos_blurred(ctx, TAGGING):
+        # The tagging photos cannot be retaken: a person decides, and no upload is asked for.
+        status, reason = REVIEW, BLURRED_TAGGING
     elif minor_new:
         status = PASS
         lead = (
@@ -629,9 +706,12 @@ def _asset_checks(ctx, decisions) -> dict:
         reason = lead + _and([_damage_phrase(i) for i in minor_new[:3]]) + "."
     else:
         status, reason = PASS, "No new damage since tagging."
+    blurred = [p.short_id for p in ctx.photos if (p.seen or {}).get("blurred")]
     decisions["assetcondition"] = (
         f"items={[(i['location'], i['type'], i['severity'], i['change']) for i in items]} "
-        f"threshold={config.CONDITION_FAIL_SEVERITY} -> {status}{marker}"
+        f"threshold={config.CONDITION_FAIL_SEVERITY}"
+        + (f" blurred photos={blurred}" if blurred else "")
+        + f" -> {status}{marker}"
     )
     out["assetcondition"] = {
         "status": status,
@@ -743,6 +823,9 @@ def _photo_issues(photos) -> list[str]:
             issues.append(f"{name} is black or blank, so nothing can be seen in it.")
         elif p.shows == SHOWS_NOTHING:
             issues.append(f"{name} is too dark or blurred, or does not show the asset or its tag.")
+        elif (p.seen or {}).get("blurred"):
+            # A note only: the photo is still used, and no verdict rests on this line.
+            issues.append(f"{name} is blurred, so small details may not be visible.")
     return issues
 
 
@@ -785,7 +868,8 @@ def build_response(ctx: AuditContext) -> tuple[dict, dict]:
     for sentence in dict.fromkeys(incomplete_sentences):
         extras.append((REASON_CHECKS_INCOMPLETE, FAIL, sentence))
 
-    # Upload problems: photos that could not be used, photos of another object, reused photos.
+    # Upload problems: photos that could not be used, blurred photos, photos of another object,
+    # reused photos, and the same photo uploaded twice in one time.
     issues = _photo_issues(ctx.photos)
     if ctx.reply:
         for slot in (AUDIT, TAGGING):
@@ -799,8 +883,11 @@ def build_response(ctx: AuditContext) -> tuple[dict, dict]:
         )
         extras.append((REASON_REUSED_PHOTO, FAIL, sentence))
         issues.append(sentence)
+    # The same photo twice in one time: a note only, it never changes the verdict.
+    for later, earlier, _distance in ctx.repeated:
+        issues.append(f"{_cap(later.name)} is the same picture as {earlier.name}.")
 
-    statuses = [c["status"] for c in checks.values() if c is not None] + [s for _, s, _ in extras]
+    statuses =[c["status"] for c in checks.values() if c is not None] + [s for _, s, _ in extras]
     finalverdict = worst_status(statuses)
     if any(key == REASON_CHECKS_INCOMPLETE for key, _, _ in extras):
         finalverdict = FAIL

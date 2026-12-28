@@ -34,7 +34,7 @@ class Photo:
     sha256: str | None = None
     fingerprint: int | None = None
     # Filled in later by the pipeline.
-    seen: dict | None = None  # what the audit call saw in it: shows, object, colour, tag_number
+    seen: dict | None = None  # what the audit call saw in it: shows, object, colour, tag_number, blurred
     codes: list[dict] = field(default_factory=list)  # zxing results: [{"value", "format"}]
 
     @property
