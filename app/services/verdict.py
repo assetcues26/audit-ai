@@ -35,7 +35,7 @@ from app.core.constants import (
 from app.services.single_call import UNNAMED_OBJECT, asset_is_packaging
 from app.services.tag_logic import (
     AUDIT_TAG_UNREADABLE_NO_TAGGING_TAG, DECODE, NO_AUDIT_TAG, NO_TAG_EITHER, NO_TAGGING_TAG, VISION,
-    TagReading, decide_tag_number, edit_distance, is_tag_like, reading_source,
+    TagReading, decide_tag_number, edit_distance, is_tag_like, numbers_match, reading_source,
 )
 from app.utils.text import as_sentence, join_sentences, sanitize_output
 
@@ -485,6 +485,42 @@ def _tagposition(ctx, decisions) -> dict:
     return _check(status, shown_t, shown_a, reason)
 
 
+# A number in a sentence that is long enough to be a tag number. Not "5410" (a model), and not the
+# digits of "1A23456" (a serial number).
+_LONG_NUMBER_RE = re.compile(r"(?<!\w)\d{5,}(?!\w)")
+
+
+def _with_shown_tag_numbers(ctx, sentence: str) -> str:
+    """Gemini's sentence with the tag numbers that the tag number check shows.
+
+    Gemini reads the numbers in the photos by eye and can miscount the zeros: "1000000142" for the
+    scanned "10000142". Such a number is replaced by the one the check shows. When a number is not
+    clearly one of the two tags, the whole sentence is left out ("" is returned), so `msg` never
+    contradicts the tag number check. The same when two numbers turn out to be one tag: "changed from
+    X to X" would make no sense.
+    """
+    decision = ctx.tag_decision
+    # Two different tags in one slot are shown as "X and Y"; "Not readable" is not a number.
+    shown = {
+        value for side in ((decision.tagging, decision.audit) if decision else ())
+        for value in str(side or "").split(" and ") if is_tag_like(value)
+    }
+    put_in = {}  # each number of the sentence -> the number the message shows for it ("" = not clear)
+
+    def checked(match) -> str:
+        number = match.group()
+        if any(number in re.findall(r"\d+", value) for value in shown):
+            put_in[number] = number
+        else:
+            same = [value for value in shown if numbers_match(number, value, exact=False)]
+            put_in[number] = same[0] if len(same) == 1 else ""
+        return put_in[number]
+
+    sentence = _LONG_NUMBER_RE.sub(checked, sentence)
+    unclear = "" in put_in.values() or len(set(put_in.values())) < len(put_in)
+    return "" if unclear else sentence
+
+
 def _tagtamper(ctx, decisions) -> dict:
     if _call_failed(ctx):
         decisions["tagtamper"] = "audit call failed -> incomplete"
@@ -505,6 +541,7 @@ def _tagtamper(ctx, decisions) -> dict:
     signs = reply["tamper_signs"] if reply else []
     label = reply["label"] if reply and not lost_in_blur else None
     seen = as_sentence(reply["tamper_reason"]) if reply and reply["tamper_reason"] else ""
+    seen = _with_shown_tag_numbers(ctx, seen)
     names = _and([TAMPER_SIGNS[s] for s in signs])
     replaced = False
     # A slot with no tag says so, also when the asset is a different one.

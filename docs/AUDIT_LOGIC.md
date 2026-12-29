@@ -294,6 +294,17 @@ for customers who do not validate tags. There is no such switch today.
 - Any tamper sign: FAIL. The signs are a fixed list (`core/constants.py`, `TAMPER_SIGNS`). Any other name Gemini
   writes is dropped.
 - Otherwise PASS. Normal ageing is not a tamper sign.
+- **Tag numbers in Gemini's sentence.** Both FAIL messages end with Gemini's own sentence. Gemini reads the numbers
+  in the photos by eye and can miscount the zeros ("1000000142" for the scanned "10000142"). So code checks every
+  number of 5 or more digits in that sentence (`_with_shown_tag_numbers`) against the two numbers that the tag
+  number check shows:
+  - it is one of them: it stays
+  - it is one of them with another count of zeros: the number of the tag number check is put in
+  - it fits neither of them, or both: the sentence is left out, so `msg` never contradicts the tag number check
+  - two different numbers in the sentence turn out to be the same tag: the sentence is left out too, because
+    "changed from 1000000059 to 1000000059" would make no sense
+  - Numbers with letters in them (serial numbers) are not checked.
+  - A tag that could not be scanned is shown as Gemini read it, in the tag number check and in this sentence.
 
 **Pinned:** `tests/test_audit_api.py`.
 
@@ -452,6 +463,9 @@ Every call goes through `services/gemini_client.py`:
 - cost protection: `MAX_CALLS_PER_MINUTE`, `MAX_CALLS_PER_HOUR`, `MAX_CALLS_PER_DAY`
 - a circuit breaker: after `CIRCUIT_BREAKER_THRESHOLD` failed calls in a row, calls stop for
   `CIRCUIT_BREAKER_TIMEOUT_SEC`
+- Google's library is loaded and the client is made when the server starts (`warm_up`, called in `app/main.py`), so
+  the first audit does not wait for it. No Gemini call is made at that point. When it fails, for example without a
+  key, the server still starts, and the first audit tries again. **Pinned:** `tests/test_gemini_client.py`.
 
 The whole audit has its own limit, `AUDIT_TIME_LIMIT_SEC`. zxing is waited for at most `BARCODE_SCAN_WAIT_SEC`
 after the audit call.
@@ -541,6 +555,8 @@ The photo limits (2 tagging, 3 audit) are fixed in `app/core/config.py`, not env
 | FAIL | The tag label has been replaced since tagging. Signs seen on it: {signs}. {sentence} |
 | FAIL | The tag shows signs of tampering: {signs}. {sentence} |
 
+A tag number in {sentence} is always one that the tag number check shows. Otherwise the sentence is left out (section 7).
+
 **Asset** (the same sentence is used for `assetmatch`, `brandmodel` and `assetcondition`)
 
 | Status | Message |
@@ -626,6 +642,13 @@ The photo limits (2 tagging, 3 audit) are fixed in `app/core/config.py`, not env
 
 ## Change log
 
+- 2026-12-29: Tag numbers in Gemini's sentence about the tag label are checked in code (section 7). Found with two
+  laptop tags: the message said "the audit photos show 10000142" and ended with "changed ... to 1000000142 at
+  audit", because Gemini miscounted the zeros. Now the sentence shows the numbers of the tag number check, and it is
+  left out when a number is not clearly one of the two tags. No status and no prompt changed.
+- 2026-12-29: Google's library is loaded at server start instead of during the first audit (section 15). On Render,
+  the Gemini step of the first audit after a start took 7 to 12 seconds, against 3 to 5 seconds later on. No rule,
+  message, prompt or response field changed. The server start takes that much longer.
 - 2026-12-28: A photo that shows nothing useful no longer counts as a photo of another object (section 8, rule 1).
   Found in a live audit with 5 photos: Gemini marked a photo of an empty desk as `nothing` and also listed it as
   another object. Before, that one photo failed `assetmatch`, `brandmodel` and `assetcondition`, although the

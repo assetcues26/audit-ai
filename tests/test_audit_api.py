@@ -497,6 +497,72 @@ def test_tamper_signs_fail(fake_gemini, fake_scan):
         "The label at audit has a torn left edge and sits at an angle.")
 
 
+# The two tags of the audits of 2026-12-29. The scan read both numbers; Gemini's sentence miscounted the zeros.
+OLD_TAG, NEW_TAG = "1000000059", "10000142"
+LABEL_REPLACED_MSG = (
+    "The tag label has been replaced since tagging. Signs seen on it: different label material or print.")
+
+
+def replaced_label_case(fake_gemini, fake_scan, sentence, old=OLD_TAG, new=NEW_TAG):
+    """Another tag label at audit. `sentence` is Gemini's own sentence about the label."""
+    t1, t2, a1, a2 = photos(4)
+    fake_scan.set(t1, old)
+    fake_scan.set(a2, new)
+    fake_gemini.replies["audit"] = audit_reply(
+        entries(T1=tag_photo("TAGGING PHOTO 1", old), A2=tag_photo("AUDIT PHOTO 2", new)),
+        label="replaced", tamper_signs=["different_label_stock"], tamper_reason=sentence)
+    return {"TaggingImages": [b64(t1), b64(t2)], "AuditImages": [b64(a1), b64(a2)]}
+
+
+def test_gemini_sentence_shows_the_scanned_tag_numbers(fake_gemini, fake_scan):
+    for written, shown in (
+        # The two real sentences.
+        ("The tag number has changed from 1000000059 at tagging to 1000000142 at audit, indicating the label was "
+         "replaced.",
+         "The tag number has changed from 1000000059 at tagging to 10000142 at audit, indicating the label was "
+         "replaced."),
+        ("The tag number has changed from 100000059 to 100000142, indicating the original tag was replaced.",
+         "The tag number has changed from 1000000059 to 10000142, indicating the original tag was replaced."),
+        # Right numbers, a model number and a serial number stay as they are.
+        ("The label on the Latitude 5410 with serial number 1A23456 now shows 10000142.",
+         "The label on the Latitude 5410 with serial number 1A23456 now shows 10000142."),
+    ):
+        resp = post(replaced_label_case(fake_gemini, fake_scan, written)).json()
+        tag, label = resp["checks"]["tagnumber"], resp["checks"]["tagtamper"]
+        assert (tag["tagging"], tag["audit"]) == (OLD_TAG, NEW_TAG)
+        assert label["status"] == "FAIL" and label["reason"] == f"{LABEL_REPLACED_MSG} {shown}"
+        assert resp["finalverdict_reason"] == ["tagnumber", "tagtamper"]
+        assert resp["msg"] == f"{tag['reason']} {label['reason']}"
+
+    # The same for a label with tamper signs.
+    body = standard_case(
+        fake_gemini, fake_scan, tamper_signs=["torn_or_cut_edges"],
+        tamper_reason=f"The label {TAG.replace('000', '00000')} is torn at the left edge.",
+    )
+    assert post(body).json()["checks"]["tagtamper"]["reason"] == (
+        f"The tag shows signs of tampering: torn or cut edges. The label {TAG} is torn at the left edge.")
+
+
+def test_gemini_sentence_with_an_unclear_tag_number_is_left_out(fake_gemini, fake_scan):
+    for written, tags in (
+        ("The label at audit shows 10000147 instead of 1000000059.", {}),  # a misread digit
+        ("The label at audit shows the number 55512345.", {}),  # the number of neither tag
+        # Both tags differ only in their zeros, so it is not clear which of them is meant.
+        ("The number on the label changed to 100000059.", {"old": "1000000059", "new": "10000059"}),
+    ):
+        resp = post(replaced_label_case(fake_gemini, fake_scan, written, **tags)).json()
+        label = resp["checks"]["tagtamper"]
+        assert label["status"] == "FAIL" and label["reason"] == LABEL_REPLACED_MSG
+        assert resp["msg"] == f"{resp['checks']['tagnumber']['reason']} {LABEL_REPLACED_MSG}"
+
+    # The same tag at both times: "changed from 1000000059 to 1000000059" would make no sense.
+    body = replaced_label_case(
+        fake_gemini, fake_scan, "The tag number has changed from 1000000059 to 100000059.", new=OLD_TAG)
+    resp = post(body).json()
+    assert resp["checks"]["tagnumber"]["status"] == "PASS"
+    assert resp["msg"] == resp["checks"]["tagtamper"]["reason"] == LABEL_REPLACED_MSG
+
+
 # --- the asset ---------------------------------------------------------------------------------
 NOTEBOOK_REASON = (
     "The tagging photos show a red spiral notebook, and the audit photos show a pink one of the same size and design."

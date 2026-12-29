@@ -3,7 +3,9 @@
 import asyncio
 
 import pytest
+from fastapi.testclient import TestClient
 
+from app.main import app
 from app.services import gemini_client as gc
 from app.utils.token_usage import start_audit_usage
 
@@ -74,6 +76,32 @@ def test_tokens_are_recorded_per_audit(fake_gemini):
     usage = run(audit())
     assert usage.totals()["llm_calls"] == 1
     assert usage.totals()["input_tokens"] == 1000
+
+
+# --- Gemini is prepared at server start --------------------------------------------------------
+def test_server_start_prepares_gemini(monkeypatch):
+    prepared = []
+    monkeypatch.setattr(gc, "warm_up", lambda: prepared.append(True))
+    with TestClient(app) as client:  # "with" runs the server start
+        assert prepared == [True]
+        assert client.get("/api/health").status_code == 200
+    assert prepared == [True]
+
+
+def test_warm_up_makes_the_client_the_audits_use(monkeypatch):
+    monkeypatch.setattr(gc, "_client", None)
+    monkeypatch.setattr(gc.config, "GEMINI_API_KEY", "not-a-real-key")
+    gc.warm_up()  # loads Google's library; no network call
+    prepared = gc._client
+    assert prepared is not None and gc._get_client() is prepared
+
+
+def test_warm_up_without_a_key_does_not_stop_the_server(monkeypatch):
+    monkeypatch.setattr(gc, "_client", None)
+    monkeypatch.setattr(gc.config, "GEMINI_API_KEY", "")
+    with TestClient(app) as client:
+        assert client.get("/api/health").status_code == 200
+    assert gc._client is None
 
 
 @pytest.mark.parametrize("text, expected", [

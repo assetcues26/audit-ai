@@ -141,6 +141,24 @@ def _get_client():
     return _client
 
 
+def warm_up() -> None:
+    """Load Google's library and make the client. Called once, when the server starts.
+
+    Loading takes about 2 seconds on a PC and longer on a small server. Without this, the first
+    audit after every server start waits for it. No Gemini call is made here. A problem never stops
+    the server: the first audit then tries again and reports it.
+    """
+    started = time.perf_counter()
+    try:
+        from google.genai import types  # noqa: F401  (`_generate` uses it)
+
+        _get_client()
+    except Exception as e:  # only the type is logged, never the text of the error
+        logger.warning(f"gemini: not ready at server start ({type(e).__name__}); the first audit tries again")
+        return
+    logger.info(f"gemini: ready at server start, loaded in {int((time.perf_counter() - started) * 1000)} ms")
+
+
 async def _generate(
     label: str, model: str, parts: list, max_output_tokens: int, media_resolution: str | None = None,
     timeout_sec: float | None = None,
