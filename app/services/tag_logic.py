@@ -11,6 +11,9 @@ The check passes on the tag number only. A decoded value that is some other code
 serial barcode) is set aside and never decides: see `set_aside_in_both`. The codes of the manufacturer
 label are compared for the asset check only: see `maker_codes`.
 
+A tag can show two numbers, one at its QR code and one in print. The number of the QR code is then
+the tag number, also when Gemini read the other one: see `use_qr_numbers`.
+
 Two rules come before the table:
 - two clearly different tag numbers in the photos of one slot always fail (`two_tags`);
 - a slot whose photos show no tag at all fails.
@@ -105,6 +108,7 @@ class TagReading:
     value: str
     source: str  # DECODE or VISION
     photo: str  # human photo name, e.g. "audit photo 2"
+    qr: bool = False  # a scanned QR code (not another kind of barcode)
 
     def matches(self, other: "TagReading") -> bool:
         return numbers_match(
@@ -234,6 +238,37 @@ def set_aside_in_both(
     )
 
 
+def _same_or_misread(a: str, b: str) -> bool:
+    return numbers_match(a, b, exact=False) or edit_distance(a, b) <= 2
+
+
+def use_qr_numbers(
+    readings: list[TagReading], registered: str | None = None,
+) -> tuple[list[TagReading], tuple[str, str] | None]:
+    """(readings of one slot, (QR number, replaced read) or None), for a tag that shows two numbers.
+
+    A read is replaced by the scanned number when that is the only code in the same photo, and it is
+    a QR code with only digits. The same read in another photo of the slot is that tag too. A read
+    that fits the scan or the registered TagNumber is kept.
+    """
+    for read in readings:
+        value = str(read.value or "").strip()
+        if read.source != VISION or not is_tag_like(value) or (registered and _same_or_misread(value, registered)):
+            continue
+        codes = [r for r in readings if r.source == DECODE and r.photo == read.photo]
+        if len(codes) != 1 or not codes[0].qr:
+            continue
+        number = str(codes[0].value).strip()
+        if not number.isdigit() or not is_tag_like(number) or _same_or_misread(number, value):
+            continue
+        return [
+            TagReading(number, VISION, r.photo)
+            if r.source == VISION and edit_distance(str(r.value or "").strip(), value) <= 2 else r
+            for r in readings
+        ], (number, value)
+    return readings, None
+
+
 def maker_codes(scanned, tag_numbers) -> list[str]:
     """The manufacturer codes among the values scanned in one slot, in capitals (AUDIT_LOGIC.md section 8).
 
@@ -327,6 +362,14 @@ def _near_miss_reason(t_value: str, a_value: str, *, registered: bool = False) -
     )
 
 
+def _two_numbers_reason(slot: str, number: str, printed: str) -> str:
+    other = "audit" if slot == "tagging" else "tagging"
+    return (
+        f"The tag has two numbers. The {slot} photos show {number} and {printed}, but only {printed} could be "
+        f"read in the {other} photos. Please check the tag."
+    )
+
+
 def decide_tag_number(
     tagging: list[TagReading],
     audit: list[TagReading],
@@ -335,7 +378,57 @@ def decide_tag_number(
     tagging_tag_visible: bool,
     audit_tag_visible: bool,
 ) -> TagDecision:
+    """The tag number check. The number of a QR code is used in place of another number that Gemini
+    read on the same tag; everything else is decided in `_decide`."""
     registered = (registered or "").strip() or None
+
+    def decide(t, a):
+        return _decide(
+            t, a, registered=registered,
+            tagging_tag_visible=tagging_tag_visible, audit_tag_visible=audit_tag_visible,
+        )
+
+    new_tagging, t_qr = use_qr_numbers(tagging, registered)
+    new_audit, a_qr = use_qr_numbers(audit, registered)
+    decision = decide(new_tagging, new_audit)
+    if not t_qr and not a_qr:
+        return decision
+    decision.detail = f"QR number used in place of the read: tagging={t_qr} audit={a_qr} | {decision.detail}"
+
+    if t_qr and a_qr:
+        # The same QR number beside clearly different printed numbers: it can be a sticker that is
+        # the same on every asset. Never a PASS, unless it is the registered TagNumber.
+        if decision.status == PASS and t_qr[0] != registered and not _same_or_misread(t_qr[1], a_qr[1]):
+            decision.status = REVIEW
+            decision.reason = (
+                f"The number {t_qr[0]} is the same in the tagging photos and the audit photos, but another number "
+                f"on the tag is different: {t_qr[1]} in the tagging photos and {a_qr[1]} in the audit photos. "
+                f"Please check the tag."
+            )
+            decision.detail += " -> the printed numbers differ -> REVIEW"
+        return decision
+
+    if decision.status != FAIL:
+        return decision
+    # The QR code was scanned at one time only. The printed numbers alone never pass the tag.
+    printed = decide(tagging, audit)
+    if printed.status == PASS:
+        slot, (number, value) = ("tagging", t_qr) if t_qr else ("audit", a_qr)
+        decision.status = REVIEW
+        decision.reason = _two_numbers_reason(slot, number, value)
+        decision.detail += " -> only the printed numbers match -> REVIEW"
+        return decision
+    return printed if printed.status == REVIEW else decision
+
+
+def _decide(
+    tagging: list[TagReading],
+    audit: list[TagReading],
+    *,
+    registered: str | None,
+    tagging_tag_visible: bool,
+    audit_tag_visible: bool,
+) -> TagDecision:
     # Decoded values that are not the tag number (a maker's barcode) never decide the check.
     tagging, audit, other_codes = set_aside_in_both(tagging, audit, registered)
     tagging_all, audit_all = clean_readings(tagging), clean_readings(audit)

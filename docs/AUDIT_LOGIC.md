@@ -21,6 +21,8 @@ that are the same were copied.
   packaging box, two tag numbers or two objects in one slot.
 - **REVIEW is kept narrow.** It is used only for:
   - a tag number that is one or two characters off, when one of the two numbers was read from the print
+  - a tag that shows two numbers, when only the number that is not at the QR code could be compared, or when that
+    number is clearly different at the two times (section 6)
   - a tagging tag that is visible but cannot be read, when no `TagNumber` was sent. Blurred tagging photos in
     which no tag was seen count as this too (section 6)
   - tagging photos that do not show the asset, or do not show where the tag was placed
@@ -137,6 +139,7 @@ that are the same were copied.
   - The barcode scan opens a JPEG in black and white, at full size. It needs about a third of the memory.
   - A JPEG bigger than the whole room is opened at half width and half height for the copy that goes to Gemini.
     The barcode scan still uses its full size.
+  - The second scan (section 6) enlarges photos of up to 5 megapixels only. A bigger photo gets the normal scan alone.
   - The zxing retry ladder (off by default) is not limited.
 - **Blank frames.** Black or one-tone frames are not sent to Gemini (`BLANK_IMAGE_GATE_ENABLED`). They are listed
   in `upload_issues`. When the other photos of that time are usable, the audit runs on them as usual.
@@ -207,6 +210,27 @@ The number is compared in code (`services/tag_logic.py`). Two readers feed it:
 - **vision**: the number Gemini read from the print in each photo.
 
 A slot's number comes from the scan when there is one, otherwise from the read.
+
+**The second scan.** A small QR code can be missed by the normal scan. When the normal scan finds no tag number in any
+photo of a time, the photos of that time in which it found nothing are scanned once more: QR codes only, in a black
+and white copy at twice the size. It runs while Gemini works. After Gemini's answer it is waited for at most
+`BARCODE_SECOND_SCAN_WAIT_SEC` (1 second). A later result is not used, and the audit goes on with Gemini's read.
+
+**A tag with two numbers.** Some tags show one number at the QR code (`20003344`) and another one in print
+(`4410-22222-XX`), and Gemini does not always read the same one. The number at the QR code is the tag number:
+
+- A read is replaced by the scanned number when that code is the only one found in the same photo, and it is a QR code
+  with only digits. The same read (or a misread of it, at most 2 characters off) in another photo of that time is
+  replaced too. A read that fits `TagNumber` is never replaced.
+- **Replaced at both times:** the two scanned numbers are compared. When they are the same but the printed numbers are
+  clearly different (more than 2 characters), it is REVIEW: the code can be a sticker that is the same on every asset.
+  A scanned number equal to `TagNumber` still passes.
+- **Replaced at one time only:** the scanned number is compared with the read of the other time. When they do not
+  match but the printed numbers do, it is REVIEW, never PASS. When the printed numbers are clearly different too, it is
+  FAIL.
+- When nothing was scanned at either time, the reads are compared as before.
+- **Enforced:** `use_qr_numbers` and `decide_tag_number` (`services/tag_logic.py`), `scan_enlarged_photos`
+  (`services/barcode_scan.py`). **Pinned:** `tests/test_two_number_tags.py`.
 
 **A scanned code that is not the tag** (a maker's serial barcode) never decides the tag number. The codes of the
 manufacturer label are used for the asset check only (section 8). When a slot has both a read and
@@ -499,7 +523,7 @@ Every call goes through `services/gemini_client.py`:
   key, the server still starts, and the first audit tries again. **Pinned:** `tests/test_gemini_client.py`.
 
 The whole audit has its own limit, `AUDIT_TIME_LIMIT_SEC`. zxing is waited for at most `BARCODE_SCAN_WAIT_SEC`
-after the audit call.
+after the audit call, and for the second scan at most `BARCODE_SECOND_SCAN_WAIT_SEC`.
 
 ## Server settings
 
@@ -529,6 +553,7 @@ The caller sends no flags. Every setting is an environment variable (or a line i
 | `BARCODE_DECODE_ENABLED` | true | The zxing scan. |
 | `BARCODE_DECODE_ENHANCE_ENABLED` | false | The zxing retry ladder. |
 | `BARCODE_SCAN_WAIT_SEC` / `BARCODE_LADDER_TIME_CAP_SEC` | 5 / 10 | zxing waits. |
+| `BARCODE_SECOND_SCAN_WAIT_SEC` | 1 | The longest wait for the second scan after Gemini's answer. 0 switches the second scan off. |
 | `TAG_REREAD_ENABLED` | false | The tag re-read. |
 | `RECAPTURE_DETECTION_ENABLED` / `RECAPTURE_ENFORCE` / `RECAPTURE_MIN_CONFIDENCE` | false / false / 0.8 | The recapture check. |
 | `CONDITION_DETAIL_LEVEL` | `trimmed` | `trimmed` or `full`. |
@@ -556,6 +581,8 @@ The photo limits (2 tagging, 3 audit) are fixed in `app/core/config.py`, not env
 | REVIEW | The tag numbers differ by one character: X in the tagging photos and Y in the audit photos. Please check the tag. |
 | REVIEW | The tag number in the audit photos (Y) differs from the registered tag number (X) by one character. Please check the tag. |
 | REVIEW | The tag number in the audit photos matches the registered tag number X, but the tagging photos show Z. Please check the tagging record of this asset. |
+| REVIEW | The tag has two numbers. The tagging photos show X and Y, but only Y could be read in the audit photos. Please check the tag. (Or the other way round.) |
+| REVIEW | The number X is the same in the tagging photos and the audit photos, but another number on the tag is different: Y in the tagging photos and Z in the audit photos. Please check the tag. |
 | REVIEW | The tag number in the tagging photos could not be read, so it could not be compared with the tag at audit. |
 | FAIL | No tag could be seen clearly in the audit photos. Upload a close-up of the tag. |
 | FAIL | The tag could not be seen clearly because audit photo 2 is blurred (or: audit photos 1 and 2 are blurred). Upload a clear close-up of the tag. |
@@ -675,6 +702,11 @@ A tag number in {sentence} is always one that the tag number check shows. Otherw
 
 ## Change log
 
+- 2026-12-29: Tags that show two numbers (section 6). The number at the QR code is now used when Gemini read the other
+  number of the tag; before, the scanned number was set aside as another code. When nothing was found by the normal
+  scan, an enlarged copy of the photo is scanned once more, with a wait of at most 1 second
+  (`BARCODE_SECOND_SCAN_WAIT_SEC`). Two REVIEW messages are new. Found with tags on which Gemini read a different one of
+  the two numbers from audit to audit. No prompt, no response field and no number of Gemini calls changed.
 - 2026-12-29: `tagging` of the tag number check is no longer empty when no number was read in the tagging photos and
   the audit photos show no number, or two different ones (section 6, rules 1 and 2). It shows `Not readable` when a
   tag was seen, otherwise `Not clearly visible`. Only this shown value changed: no status, message or prompt.

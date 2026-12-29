@@ -6,7 +6,8 @@
 2. The audit call: ONE Gemini call that gets every usable photo and answers everything
    (services/single_call.py). The recapture check runs alongside it when
    RECAPTURE_DETECTION_ENABLED is on.
-3. Wait for zxing (at most BARCODE_SCAN_WAIT_SEC more), decide the tag number in code, optional
+3. Wait for zxing (at most BARCODE_SCAN_WAIT_SEC more, and at most BARCODE_SECOND_SCAN_WAIT_SEC for
+   the second scan of enlarged photos), decide the tag number in code, optional
    tag re-read.
 4. The verdict (code).
 5. Optional: Gemini writes the final message (GEMINI_FINAL_MESSAGE_ENABLED).
@@ -25,7 +26,7 @@ from app.core import config
 from app.core.constants import PASS, SHOWS_TAG, SLOTS, TAGGING
 from app.core.exceptions import AuditTimeout, RequestError
 from app.core.models import AuditRequest, photo_count_words
-from app.services.barcode_scan import scan_photos
+from app.services.barcode_scan import scan_enlarged_photos, scan_photos
 from app.services.final_message import wants_final_message, write_final_message
 from app.services.image_hash import find_repeated_photos, find_reused_photos
 from app.services.image_prep import Photo, prepare_photo
@@ -272,12 +273,17 @@ async def _run_calls(
     repeated = find_repeated_photos(photos)  # the same photo twice in one time: a note only
 
     scan_task = asyncio.create_task(scan_photos(photos))
+    second_scan = (
+        asyncio.create_task(scan_enlarged_photos(photos, scan_task))
+        if config.BARCODE_SECOND_SCAN_WAIT_SEC > 0 else None
+    )
     recapture_task = asyncio.create_task(check_recapture(photos)) if recapture_on else None
 
     # The audit call: every photo that could be opened and is not blank, sent once.
     sendable = [p for p in photos if p.sendable]
     with step("gemini", timings):
         outcome = await run_audit_call(req, sendable)
+    answered = time.monotonic()
     if outcome.result is not None and not outcome.ok:
         logger.warning("audit call failed: no check that needs Gemini can be completed")
     logger.info(
@@ -300,6 +306,14 @@ async def _run_calls(
             logger.warning(f"zxing still running after {config.BARCODE_SCAN_WAIT_SEC}s: using what it found so far")
         except Exception as e:
             logger.warning(f"zxing scan failed: {e}")
+        if second_scan is not None:
+            left = max(0.0, config.BARCODE_SECOND_SCAN_WAIT_SEC - (time.monotonic() - answered))
+            try:
+                await asyncio.wait_for(second_scan, timeout=left)
+            except asyncio.TimeoutError:
+                logger.info(f"second zxing scan stopped after {config.BARCODE_SECOND_SCAN_WAIT_SEC:g}s: not used")
+            except Exception as e:
+                logger.warning(f"second zxing scan failed: {e}")
 
     ctx = AuditContext(
         req=req, photos=photos, result=outcome.result, reply=outcome.reply,

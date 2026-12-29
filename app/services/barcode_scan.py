@@ -4,6 +4,8 @@
   wait until there is room for them in memory (services/photo_memory.py).
 - No early stop for the normal scan: it is fast, and a full scan catches two different tags
   in one slot.
+- A second scan of enlarged photos looks for a small QR code, only for a time (tagging or audit) in
+  which the normal scan found no tag number (`scan_enlarged_photos`).
 - The retry ladder (enhanced copies of the photo) runs only when BARCODE_DECODE_ENHANCE_ENABLED
   is on: only on photos the normal scan missed, slot by slot, stopping as soon as the slot has a
   tag-like number, and within BARCODE_LADDER_TIME_CAP_SEC.
@@ -30,6 +32,9 @@ from app.services.tag_logic import is_tag_like
 logger = logging.getLogger("audit")
 
 _EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="zxing")
+
+# A bigger photo is not enlarged: its codes are large enough, and the copy would need too much memory.
+ENLARGE_MAX_PIXELS = 5_000_000
 
 
 def _codes(results) -> list[dict]:
@@ -74,6 +79,24 @@ def scan_bytes(raw: bytes, *, ladder: bool = False, deadline: float | None = Non
     return []
 
 
+def scan_enlarged(raw: bytes) -> list[dict]:
+    """Look for QR codes in a black and white copy of one photo at twice its size."""
+    if not raw or not bd.decoder_available() or not config.BARCODE_DECODE_ENABLED:
+        return []
+    try:
+        with Image.open(BytesIO(raw)) as image:
+            image.draft("L", image.size)
+            width, height = image.size
+            if width * height > ENLARGE_MAX_PIXELS:
+                return []
+            with room_for(width * height):
+                big = image.convert("L").resize((width * 2, height * 2), Image.Resampling.BILINEAR)
+                return _codes(bd._zxing.read_barcodes(big, formats=bd._zxing.BarcodeFormat.QRCode))
+    except Exception as e:
+        logger.warning(f"second zxing scan failed: {e}")
+    return []
+
+
 def _has_tag_number(photos) -> bool:
     return any(is_tag_like(c["value"]) for p in photos for c in p.codes)
 
@@ -111,3 +134,28 @@ async def scan_photos(photos) -> None:
 
     found = {p.short_id: [c["value"] for c in p.codes] for p in targets if p.codes}
     logger.info(f"zxing done in {int((time.monotonic() - started) * 1000)} ms: {found or 'nothing found'}")
+
+
+async def scan_enlarged_photos(photos, normal_scan) -> None:
+    """The second scan. Runs after the normal scan, for a time in which that found no tag number.
+
+    When the pipeline stops waiting it cancels this task, so a late result is never stored: the
+    codes cannot change after the tag number was decided.
+    """
+    await asyncio.shield(normal_scan)
+    loop = asyncio.get_running_loop()
+    targets = []
+    for slot in SLOTS:
+        slot_photos = [p for p in photos if p.slot == slot and p.opened and p.original]
+        if not _has_tag_number(slot_photos):
+            targets += [p for p in slot_photos if not p.codes]
+    if not targets:
+        return
+    started = time.monotonic()
+
+    async def _enlarged(photo):
+        photo.codes = await loop.run_in_executor(_EXECUTOR, scan_enlarged, photo.original)
+
+    await asyncio.gather(*(_enlarged(p) for p in targets))
+    found = {p.short_id: [c["value"] for c in p.codes] for p in targets if p.codes}
+    logger.info(f"second zxing scan done in {int((time.monotonic() - started) * 1000)} ms: {found or 'nothing found'}")

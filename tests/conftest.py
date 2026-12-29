@@ -101,6 +101,8 @@ class FakeScan:
 
     def __init__(self):
         self.codes: dict[str, list[str]] = {}
+        self.enlarged: dict[str, list[str]] = {}  # found only by the second scan
+        self.enlarged_calls = 0
 
     def set(self, photo_bytes: bytes, *values: str):
         self.codes[hashlib.sha256(photo_bytes).hexdigest()] = list(values)
@@ -111,11 +113,19 @@ class FakeScan:
         values = self.codes.get(hashlib.sha256(raw).hexdigest(), [])
         return [{"value": v, "format": "QRCODE"} for v in values]
 
+    def set_enlarged(self, photo_bytes: bytes, *values: str):
+        self.enlarged[hashlib.sha256(photo_bytes).hexdigest()] = list(values)
+
+    def scan_enlarged(self, raw):
+        self.enlarged_calls += 1
+        return [{"value": v, "format": "QRCODE"} for v in self.enlarged.get(hashlib.sha256(raw).hexdigest(), [])]
+
 
 @pytest.fixture
 def fake_scan(monkeypatch):
     fake = FakeScan()
     monkeypatch.setattr(barcode_scan, "scan_bytes", fake.scan)
+    monkeypatch.setattr(barcode_scan, "scan_enlarged", fake.scan_enlarged)
     return fake
 
 

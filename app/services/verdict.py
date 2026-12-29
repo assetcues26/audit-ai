@@ -3,7 +3,8 @@
 Rules (docs/AUDIT_LOGIC.md):
 - FAIL when something is wrong, or the photos lack what the audit needs: no tag, no asset, only
   the packaging box, two different tag numbers or two different objects in one slot.
-- REVIEW only for a near-miss tag read, a tagging tag that cannot be read, tagging photos that do
+- REVIEW only for a near-miss tag read, a tag with two numbers of which only one could be compared,
+  a tagging tag that cannot be read, tagging photos that do
   not show the asset or the tag's place, tagging photos too blurred to show the tag or to compare
   the condition, a tag at another spot on the same part of the asset, and a comparison Gemini could
   not make.
@@ -166,7 +167,7 @@ def slot_readings(ctx: AuditContext, slot: str) -> list[TagReading]:
     photos = [p for p in ctx.photos if p.slot == slot]
     for p in photos:
         for code in p.codes:
-            reads.append(TagReading(code["value"], DECODE, p.name))
+            reads.append(TagReading(code["value"], DECODE, p.name, qr=code["format"] == "QRCODE"))
     for p in photos:
         number = (p.seen or {}).get("tag_number")
         if number and number != "UNREADABLE":

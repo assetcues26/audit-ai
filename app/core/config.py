@@ -117,6 +117,9 @@ BARCODE_DECODE_ENABLED = _bool("BARCODE_DECODE_ENABLED", True)
 BARCODE_DECODE_ENHANCE_ENABLED = _bool("BARCODE_DECODE_ENHANCE_ENABLED", False)
 # The longest we wait for zxing after the audit call has finished.
 BARCODE_SCAN_WAIT_SEC = _float("BARCODE_SCAN_WAIT_SEC", 5.0)
+# The longest we wait for the second scan (enlarged photos, only when the normal scan found no tag
+# number) after the audit call has finished. 0 switches the second scan off.
+BARCODE_SECOND_SCAN_WAIT_SEC = _float("BARCODE_SECOND_SCAN_WAIT_SEC", 1.0)
 # Time cap for the retry ladder of one audit (only when the ladder is on).
 BARCODE_LADDER_TIME_CAP_SEC = _float("BARCODE_LADDER_TIME_CAP_SEC", 10.0)
 
