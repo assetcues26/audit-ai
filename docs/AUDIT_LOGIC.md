@@ -27,8 +27,10 @@ that are the same were copied.
   - tagging photos of the asset that are all blurred, so the condition could not be compared (section 10)
   - a tag that is on the same part of the asset but at another spot on it (section 7)
   - an asset or a tag position that could not be compared
+  - an asset that looks the same but has another code on its manufacturer label (section 8)
 - **The tagging photos cannot be retaken.** They come from the tagging record. A message about them never asks
-  for a new upload. It ends with "The tagging record of this asset needs to be corrected."
+  for a new upload. It ends with "The tagging record of this asset needs to be corrected." When no tag was seen
+  in them, it ends with "Please check the tagging record of this asset.", because a small tag can be missed.
 - **Messages are full sentences** that a person who has not seen the photos can understand.
 
 ## 2. The request
@@ -206,7 +208,8 @@ The number is compared in code (`services/tag_logic.py`). Two readers feed it:
 
 A slot's number comes from the scan when there is one, otherwise from the read.
 
-**A scanned code that is not the tag** (a maker's serial barcode) never decides. When a slot has both a read and
+**A scanned code that is not the tag** (a maker's serial barcode) never decides the tag number. The codes of the
+manufacturer label are used for the asset check only (section 8). When a slot has both a read and
 scanned codes, a scanned code counts only if it matches the read, is at most 2 characters from it, or has the
 same form (same length, digits and letters in the same places). A code set aside in one slot is also set aside in
 the other slot when that slot has no read of its own. A scan equal to `TagNumber` is never set aside.
@@ -216,9 +219,11 @@ the other slot when that slot has no read of its own. A scan equal to `TagNumber
 1. **Two different tag numbers in one slot: FAIL.** Two values from the same photo are one tag read twice, and
    two values 1 or 2 characters apart with a read among them are one tag misread: neither counts. The audit slot
    is checked first.
-2. **Nothing read at audit: FAIL.** The message says whether no tag is visible or the tag could not be read.
-   When no tag is visible in the tagging photos either, it is one combined sentence that asks for a close-up of
-   the tag and says the tagging record needs to be corrected, and `tagging` shows `No tag visible`.
+2. **Nothing read at audit: FAIL.** The message says whether no tag could be seen clearly, the tag could not be
+   seen clearly because a photo is blurred (below), or the tag could not be read. When no tag was seen in the
+   tagging photos either, it is one combined sentence that asks for a close-up of the tag and for a check of the
+   tagging record, and `tagging` shows `Not clearly visible`. When a tag was seen there but its number could not
+   be read, `tagging` shows `Not readable`.
 3. **No tag visible in the tagging photos: FAIL,** also when `TagNumber` was sent. Blurred tagging photos are the
    exception (below).
 4. **With `TagNumber`:** the audit number is compared with it.
@@ -243,13 +248,19 @@ the other slot when that slot has no read of its own. A scan equal to `TagNumber
   - Without `TagNumber`: REVIEW, as in rule 5. With `TagNumber`: the audit number is compared with it, as in
     rule 4.
   - One tagging photo that is not blurred, and shows no tag, is enough for FAIL (rule 3).
-  - This is for the tagging photos only, because they cannot be retaken. Blurred audit photos without a visible
-    tag are FAIL, and the message asks for a close-up of the tag.
+  - REVIEW is for the tagging photos only, because they cannot be retaken.
+- **A blurred audit photo may hide the tag.** When no tag was seen at audit and at least one audit photo is
+  blurred, the three tag checks stay FAIL, because the auditor can take the photo again. Only the words change: the
+  message says that the tag could not be seen clearly, names the blurred photos and asks for a clear close-up.
+  - When every audit photo is clear, the message is "No tag could be seen clearly in the audit photos".
+  - When no tag is visible in the tagging photos either, the combined sentence of rule 2 is kept.
+- **Gemini can miss a small tag in a clear photo.** So no message says for certain that there is no tag: it says
+  that no tag could be seen clearly, and `tagging` or `audit` shows `Not clearly visible`. The checks stay FAIL.
 - **Known gap.** When a tag photo is blurred and nothing was scanned, Gemini can still copy the other time's
   number onto it. The prompt rule is the only guard for now. Two stronger options are parked: reading each tag
   photo again alone, and a sharpness check in code.
 - **Enforced:** `services/tag_logic.py`, `services/verdict.py` (`slot_readings`, `tag_visible`,
-  `_tag_lost_in_blur`). **Pinned:** `tests/test_tag_logic.py`, `tests/test_audit_api.py`.
+  `_tag_lost_in_blur`, `_audit_tag_blurred`). **Pinned:** `tests/test_tag_logic.py`, `tests/test_audit_api.py`.
 
 ## 7. Tag position and tag label
 
@@ -342,7 +353,8 @@ These rules decide `assetmatch`, `brandmodel` and `assetcondition` together, in 
      size or brand.
    - Gemini says `same_colour: different`, even when it calls the asset the same.
    - The serial numbers conflict (below).
-6. `same_asset: same`: PASS. Items that look identical count as the same.
+6. `same_asset: same`: PASS. Items that look identical count as the same. One exception: the scanned codes of the
+   manufacturer label differ (below). Then `assetmatch` is REVIEW.
 7. `same_asset: cannot_tell`: REVIEW.
 
 **Serial number.** It is part of `assetmatch`, not a check of its own. Gemini writes a serial number only when it
@@ -353,8 +365,27 @@ is marked as one ("S/N", "Serial No") and every character is clear.
 - **Ignored:** not readable at one time, 1 or 2 characters different (a misread), or one number being part of the
   other (a partial read).
 
-**Enforced:** `services/verdict.py` (`_asset_gate`, `_different_asset`, `serial_conflict`). **Pinned:**
-`tests/test_audit_api.py`.
+**Code on the manufacturer label.** Two assets of the same model look alike, so an old tag moved to another one could
+pass. zxing also scans the code on the manufacturer label (the Service Tag of a Dell laptop, for example), and
+code compares it.
+
+- **REVIEW** when Gemini calls the asset the same and the codes at tagging and at audit differ. One character is
+  enough, because a scan is exact. Only `assetmatch` changes. It never changes a FAIL.
+- It is REVIEW and not FAIL, and the message never says "serial number": a scan cannot tell a serial number from a
+  part number or a network address.
+- **What counts as such a code:** 5 to 20 characters, letters and digits mixed. Links and plain numbers do not
+  count. When a code holds several values with commas (HP: serial number, product number, model), only the first
+  one counts. A code that is a tag number of this audit, or has the same form as one, does not count.
+- **Not compared:** no such code at one of the times, or codes of different lengths. One code found at both times
+  means the same asset.
+- **Known gaps.**
+  - An asset with two such codes of the same length gets a needless REVIEW when each time shows another one.
+  - Two assets of one model with the same product code in both sets of photos count as the same asset, even when
+    their other codes differ.
+
+**Enforced:** `services/verdict.py` (`_asset_gate`, `_different_asset`, `serial_conflict`,
+`_maker_code_difference`), `services/tag_logic.py` (`maker_codes`, `different_maker_codes`). **Pinned:**
+`tests/test_audit_api.py`, `tests/test_tag_logic.py`.
 
 ## 9. Brand
 
@@ -393,8 +424,8 @@ is marked as one ("S/N", "Serial No") and every character is clear.
 - **Damage that was still seen comes first.** New or worsened damage at or above the fail level fails with the
   damage message, also when the photos are blurred.
 - **Only the status and reason of `assetcondition` change.** `grade`, `condition_score`, `summary` and
-  `damage_items` stay as Gemini wrote them. The only other rule that looks at blur is the one for a tag that was
-  not seen in blurred tagging photos (sections 6 and 7).
+  `damage_items` stay as Gemini wrote them. The only other rules that look at blur are the ones for a tag that was
+  not seen in blurred photos (sections 6 and 7).
 - A photo in which nothing can be made out is `nothing`, not blurred. It keeps its own line in `upload_issues`.
 - **Enforced:** `services/verdict.py` (`_asset_photos_blurred`, `_asset_checks`, `_photo_issues`). **Pinned:**
   `tests/test_audit_api.py`.
@@ -526,11 +557,12 @@ The photo limits (2 tagging, 3 audit) are fixed in `app/core/config.py`, not env
 | REVIEW | The tag number in the audit photos (Y) differs from the registered tag number (X) by one character. Please check the tag. |
 | REVIEW | The tag number in the audit photos matches the registered tag number X, but the tagging photos show Z. Please check the tagging record of this asset. |
 | REVIEW | The tag number in the tagging photos could not be read, so it could not be compared with the tag at audit. |
-| FAIL | No tag is visible in the audit photos. Upload a close-up of the tag. |
+| FAIL | No tag could be seen clearly in the audit photos. Upload a close-up of the tag. |
+| FAIL | The tag could not be seen clearly because audit photo 2 is blurred (or: audit photos 1 and 2 are blurred). Upload a clear close-up of the tag. |
 | FAIL | The tag in the audit photos could not be read. Upload a clear close-up of the tag. |
-| FAIL | No tag is visible in the tagging photos, so the tag could not be compared. The tagging record of this asset needs to be corrected. |
-| FAIL | No tag is visible in the tagging photos or in the audit photos. Upload a close-up of the tag. The tagging record of this asset also needs to be corrected. |
-| FAIL | The tag in the audit photos could not be read, and no tag is visible in the tagging photos. Upload a clear close-up of the tag. The tagging record of this asset also needs to be corrected. |
+| FAIL | No tag could be seen clearly in the tagging photos, so the tag could not be compared. Please check the tagging record of this asset. |
+| FAIL | No tag could be seen clearly in the tagging photos or in the audit photos. Upload a close-up of the tag. Please also check the tagging record of this asset. |
+| FAIL | The tag in the audit photos could not be read, and no tag could be seen clearly in the tagging photos. Upload a clear close-up of the tag. Please also check the tagging record of this asset. |
 | FAIL | The audit photos show two different tag numbers (X and Y). Upload photos of one asset only. |
 | FAIL | The tagging photos show two different tag numbers (X and Y). The tagging record of this asset needs to be corrected. |
 
@@ -566,6 +598,7 @@ A tag number in {sentence} is always one that the tag number check shows. Otherw
 | FAIL | The audit photos show a different asset from the tagging photos. Its colour is {colour} in the tagging photos and {colour} in the audit photos. |
 | FAIL | The audit photos show a different asset from the tagging photos. The serial number is X in the tagging photos and Y in the audit photos. |
 | REVIEW | The photos do not show enough of the asset to confirm that it is the same one. {sentence} |
+| REVIEW | The manufacturer label shows a different code: X in the tagging photos and Y in the audit photos. Please check that it is the same asset. |
 | FAIL | The audit photos show only the packaging box, not the asset itself. Upload photos of the asset itself. |
 | FAIL | The tagging photos show only the packaging box, not the asset itself, so the asset could not be compared. The tagging record of this asset needs to be corrected. |
 | FAIL | The audit photos do not show the asset itself. Upload a photo of the asset. |
@@ -628,7 +661,8 @@ A tag number in {sentence} is always one that the tag number check shows. Otherw
 - When blur changes the condition check (section 10), `grade`, `condition_score` and `summary` still show what
   Gemini wrote for the blurred photos.
 - REVIEW may later be removed, so that only PASS and FAIL remain. Not decided (2026-12-24).
-- The rules of 2026-12-24 are pinned by unit tests only. They have not been run against Gemini yet.
+- Live runs with Gemini have used test photos so far: 32 cases on 2026-12-23, and 35 cases on 2026-12-24 after the
+  changes of that day. No run with confirmed production photos has been made yet.
 - The brand gap (section 9).
 - A look-alike asset of the same colour, design and brand cannot be told apart from the photos alone. The tag
   number, the serial number and the tag position are the guards.
@@ -638,10 +672,29 @@ A tag number in {sentence} is always one that the tag number check shows. Otherw
 - The strict rules (look-alike colour, tagging-photo problems as FAIL, no-tag as FAIL) were chosen for the start
   and may be softened after testing.
 - Tag checks may later be switched off per customer. No switch exists today.
-- No live Gemini run has been made yet.
 
 ## Change log
 
+- 2026-12-29: `tagging` of the tag number check is no longer empty when no number was read in the tagging photos and
+  the audit photos show no number, or two different ones (section 6, rules 1 and 2). It shows `Not readable` when a
+  tag was seen, otherwise `Not clearly visible`. Only this shown value changed: no status, message or prompt.
+- 2026-12-29: The scanned codes of the manufacturer label are compared (section 8). When the asset looks the same but
+  the codes at tagging and at audit differ, `assetmatch` is REVIEW instead of PASS. Found with two laptops of the same
+  model: Gemini called them the same, although their Service Tags differ. The scan had read both, but only the tag
+  number used it. No prompt and no response field changed, and there is no extra Gemini call.
+- 2026-12-29: The messages for a tag that was not seen no longer say that there is no tag (section 6). They say "No
+  tag could be seen clearly in the audit photos" (or the tagging photos, or both), and "Please check the tagging
+  record" instead of "needs to be corrected". Found with clear photos of a printer and a barcode scanner: both
+  have a small asset tag, and Gemini answered "no tag" for both. An extra prompt line was tried first and helped
+  in only 1 of 4 test requests, so the prompt is unchanged. No status and no response field changed. `tagging` and
+  `audit` show `Not clearly visible` for such a time (before: `No tag visible`).
+- 2026-12-29: A tag that may be hidden by a blurred audit photo is no longer called missing (section 6). When no tag
+  was seen at audit and at least one audit photo is blurred, the three tag checks say "The tag could not be seen
+  clearly because audit photo 2 is blurred. Upload a clear close-up of the tag.", and `audit` shows `Not clearly
+  visible`. Before, they said "No tag is visible in the audit photos", although the tag was in the blurred photo.
+  The checks stay FAIL, and no prompt or response field changed. Gemini's own condition sentence can still say
+  that the tag is missing.
+- 2026-12-29: Two open points that said no live Gemini run had been made were out of date. They are corrected.
 - 2026-12-29: Tag numbers in Gemini's sentence about the tag label are checked in code (section 7). Found with two
   laptop tags: the message said "the audit photos show 10000142" and ended with "changed ... to 1000000142 at
   audit", because Gemini miscounted the zeros. Now the sentence shows the numbers of the tag number check, and it is

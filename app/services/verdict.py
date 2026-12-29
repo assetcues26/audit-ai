@@ -34,8 +34,9 @@ from app.core.constants import (
 )
 from app.services.single_call import UNNAMED_OBJECT, asset_is_packaging
 from app.services.tag_logic import (
-    AUDIT_TAG_UNREADABLE_NO_TAGGING_TAG, DECODE, NO_AUDIT_TAG, NO_TAG_EITHER, NO_TAGGING_TAG, VISION,
-    TagReading, decide_tag_number, edit_distance, is_tag_like, numbers_match, reading_source,
+    AUDIT_TAG_UNREADABLE_NO_TAGGING_TAG, DECODE, NO_AUDIT_TAG, NO_TAG_EITHER, NO_TAG_SHOWN, NO_TAGGING_TAG,
+    VISION, TagReading, decide_tag_number, different_maker_codes, edit_distance, is_tag_like, maker_codes,
+    numbers_match, reading_source,
 )
 from app.utils.text import as_sentence, join_sentences, sanitize_output
 
@@ -62,6 +63,8 @@ BLURRED_AUDIT = (
 BLURRED_TAGGING = (
     "The tagging photos are blurred, so the condition at tagging could not be compared with the condition at audit."
 )
+# No tag was seen at audit, but an audit photo is blurred: the tag may be in that photo (section 6).
+BLURRED_AUDIT_TAG = "The tag could not be seen clearly because {photos} blurred. Upload a clear close-up of the tag."
 INCOMPLETE ="The {what} could not be completed. This is a processing issue, not a problem with the uploaded photos."
 # A time whose photos are all black or blank (docs/AUDIT_LOGIC.md section 4): every check gives one
 # of these sentences.
@@ -72,6 +75,13 @@ BLANK_BOTH = (
     "blank too, so the tagging record of this asset also needs to be corrected."
 )
 BLANK_SHOWN = "Black or blank"
+
+# The scanned codes of the manufacturer label differ (section 8). It never says "serial number": a scan
+# cannot tell a serial number from another code. No apostrophe: the output rules remove it.
+MAKER_CODE_DIFFERS = (
+    "The manufacturer label shows a different code: {tagging} in the tagging photos and {audit} in the "
+    "audit photos. Please check that it is the same asset."
+)
 
 # Serial numbers: both must have at least this many letters and digits to be compared, and they
 # conflict when at least this many characters differ (fewer is treated as a misread).
@@ -191,6 +201,22 @@ def tag_visible(ctx: AuditContext, slot: str) -> bool:
     """A tag counts as visible in a slot when one was seen there, or when it can be hidden by the
     blur of the tagging photos."""
     return _tag_seen(ctx, slot) or (slot == TAGGING and _tag_lost_in_blur(ctx))
+
+
+def _audit_tag_blurred(ctx: AuditContext) -> str | None:
+    """The sentence for a tag that was not seen at audit while an audit photo is blurred, or None.
+
+    The tag may be in the blurred photo, so the sentence names that photo. It is still a FAIL:
+    the auditor can take the photo again. When the tagging photos show no tag either, the sentence
+    about both times (NO_TAG_EITHER) is kept.
+    """
+    if _tag_seen(ctx, AUDIT) or not tag_visible(ctx, TAGGING):
+        return None
+    numbers = [str(p.number) for p in ctx.photos if p.slot == AUDIT and (p.seen or {}).get("blurred")]
+    if not numbers:
+        return None
+    photos = f"audit photo {numbers[0]} is" if len(numbers) == 1 else f"audit photos {_and(numbers)} are"
+    return BLURRED_AUDIT_TAG.format(photos=photos)
 
 
 def decide_tags(ctx: AuditContext):
@@ -322,6 +348,20 @@ def serial_conflict(tagging_serial, audit_serial) -> bool:
     return edit_distance(t, a) >= SERIAL_CONFLICT_CHARS
 
 
+def _maker_code_difference(ctx) -> tuple[str, str] | None:
+    """(code at tagging, code at audit) when the scanned manufacturer codes differ, else None."""
+    decision = ctx.tag_decision
+    tags = [getattr(ctx.req, "tag_number", None)]
+    tags += [r.value for slot in (TAGGING, AUDIT) for r in slot_readings(ctx, slot) if r.source == VISION]
+    if decision is not None:  # two different tags in one slot are shown as "X and Y"
+        tags += [v for side in (decision.tagging, decision.audit) for v in str(side or "").split(" and ")]
+    tagging, audit = (
+        maker_codes([c["value"] for p in ctx.photos if p.slot == slot for c in p.codes], tags)
+        for slot in (TAGGING, AUDIT)
+    )
+    return different_maker_codes(tagging, audit)
+
+
 def _different_asset(ctx) -> tuple[str, str] | None:
     """(sentence, which rule) when the audit photos show another asset than the tagging photos."""
     reply = ctx.reply
@@ -380,7 +420,7 @@ def _missing_tag_reason(ctx, a_vis: bool, t_vis: bool) -> str | None:
     says it once.
     """
     if not a_vis:
-        return NO_AUDIT_TAG if t_vis else NO_TAG_EITHER
+        return (_audit_tag_blurred(ctx) or NO_AUDIT_TAG) if t_vis else NO_TAG_EITHER
     if not t_vis:
         decision = ctx.tag_decision
         if decision is not None and decision.reason == AUDIT_TAG_UNREADABLE_NO_TAGGING_TAG:
@@ -410,7 +450,10 @@ def _tagnumber(ctx, decisions) -> dict:
         decisions["tagnumber"] = "audit call failed -> incomplete"
         return _with_sources(ctx, _incomplete_check("audit", **extra))
     decisions["tagnumber"] = d.detail
-    return _with_sources(ctx, _check(d.status, d.tagging, d.audit, d.reason, **extra))
+    reason = d.reason
+    if reason == NO_AUDIT_TAG:
+        reason = _audit_tag_blurred(ctx) or NO_AUDIT_TAG
+    return _with_sources(ctx, _check(d.status, d.tagging, d.audit, reason, **extra))
 
 
 def _tagposition(ctx, decisions) -> dict:
@@ -423,8 +466,8 @@ def _tagposition(ctx, decisions) -> dict:
     a_pos = reply[AUDIT]["tag_position"] if reply else None
     # No tag was seen in the blurred tagging photos: an answer about a move has nothing behind it.
     change = reply["position_change"] if reply and not _tag_lost_in_blur(ctx) else None
-    shown_t = _cap(t_pos) if t_pos else ("Not shown" if t_vis else "No tag visible")
-    shown_a = _cap(a_pos) if a_pos else ("Not shown" if a_vis else "No tag visible")
+    shown_t = _cap(t_pos) if t_pos else ("Not shown" if t_vis else NO_TAG_SHOWN)
+    shown_a = _cap(a_pos) if a_pos else ("Not shown" if a_vis else NO_TAG_SHOWN)
     # A slot with no tag says so, also when the asset is a different one.
     different = _different_asset_and_tag(ctx) if (a_vis and t_vis) else None
     missing = _missing_tag_reason(ctx, a_vis, t_vis)
@@ -536,7 +579,7 @@ def _tagtamper(ctx, decisions) -> dict:
         if which_label:
             # A replaced label: say which label each value describes ("Original label, intact").
             return f"{which_label}, {cond[:1].lower() + cond[1:]}" if cond else which_label
-        return _cap(cond) if cond else ("Tag visible" if visible else "No tag visible")
+        return _cap(cond) if cond else ("Tag visible" if visible else NO_TAG_SHOWN)
 
     signs = reply["tamper_signs"] if reply else []
     label = reply["label"] if reply and not lost_in_blur else None
@@ -679,12 +722,17 @@ def _asset_checks(ctx, decisions) -> dict:
     # Same asset
     t_asset = _cap(t_side.get("asset") or "") or "Not visible"
     a_asset = _cap(a_side.get("asset") or "") or "Not visible"
+    maker = None
     if gate:
         status, reason = gate
     elif different:
         status, reason = FAIL, different
     elif reply["same_asset"] == "same":
         status, reason = PASS, reply["same_asset_reason"] or "The same asset is shown at tagging and at audit."
+        maker = _maker_code_difference(ctx)
+        if maker:
+            # The assets look the same, but the manufacturer label does not: a person checks.
+            status, reason = REVIEW, MAKER_CODE_DIFFERS.format(tagging=maker[0], audit=maker[1])
     else:
         status = REVIEW
         reason = (
@@ -700,7 +748,8 @@ def _asset_checks(ctx, decisions) -> dict:
     decisions["assetmatch"] = (
         f"same_asset={reply['same_asset'] if reply else None} same_colour={reply['same_colour'] if reply else None} "
         f"serial tagging={t_side.get('serial_number')} audit={a_side.get('serial_number')} "
-        f"gate={gate}{background} -> {status}{marker}"
+        f"gate={gate}{background}" + (f" manufacturer codes differ={maker}" if maker else "")
+        + f" -> {status}{marker}"
     )
     out["assetmatch"] = _check(status, t_asset, a_asset, reason)
 

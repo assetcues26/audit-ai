@@ -1,7 +1,9 @@
 """The whole audit through the API: one Gemini call, the verdict in code."""
 
 import asyncio
+import base64
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.core import config
@@ -25,10 +27,10 @@ SIX_CHECKS = ("tagnumber", "tagposition", "tagtamper", "assetmatch", "brandmodel
 ASSET_CHECKS = ["assetmatch", "brandmodel", "assetcondition"]
 TAG_CHECKS = ["tagnumber", "tagposition", "tagtamper"]
 NO_TAGGING_TAG = (
-    "No tag is visible in the tagging photos, so the tag could not be compared. "
-    "The tagging record of this asset needs to be corrected."
+    "No tag could be seen clearly in the tagging photos, so the tag could not be compared. "
+    "Please check the tagging record of this asset."
 )
-NO_AUDIT_TAG = "No tag is visible in the audit photos. Upload a close-up of the tag."
+NO_AUDIT_TAG = "No tag could be seen clearly in the audit photos. Upload a close-up of the tag."
 DIFFERENT = "The audit photos show a different asset from the tagging photos."
 PROCESSING = "This is a processing issue, not a problem with the uploaded photos."
 
@@ -337,8 +339,8 @@ def test_no_tag_in_the_tagging_photos_fails_and_never_asks_for_new_tagging_photo
     assert resp["finalverdict"] == "FAIL" and resp["finalverdict_reason"] == TAG_CHECKS
     assert resp["msg"] == NO_TAGGING_TAG
     assert "upload" not in resp["msg"].lower()
-    assert resp["checks"]["tagnumber"]["tagging"] == "No tag visible"
-    assert resp["checks"]["tagposition"]["tagging"] == "No tag visible"
+    assert resp["checks"]["tagnumber"]["tagging"] == "Not clearly visible"
+    assert resp["checks"]["tagposition"]["tagging"] == "Not clearly visible"
 
 
 def test_no_tag_in_the_audit_photos_fails(fake_gemini, fake_scan):
@@ -349,7 +351,7 @@ def test_no_tag_in_the_audit_photos_fails(fake_gemini, fake_scan):
     )
     resp = post(body).json()
     assert resp["finalverdict_reason"] == TAG_CHECKS and resp["msg"] == NO_AUDIT_TAG
-    assert resp["checks"]["tagnumber"]["audit"] == "No tag visible"
+    assert resp["checks"]["tagnumber"]["audit"] == "Not clearly visible"
 
 
 NO_TAG_SIDE = {"tag_visible": False, "tag_position": None, "label_condition": None}
@@ -363,13 +365,13 @@ def test_no_tag_in_either_slot_is_one_sentence(fake_gemini, fake_scan):
     )
     resp = post(body).json()
     sentence = (
-        "No tag is visible in the tagging photos or in the audit photos. Upload a close-up of the tag. "
-        "The tagging record of this asset also needs to be corrected.")
+        "No tag could be seen clearly in the tagging photos or in the audit photos. Upload a close-up of the tag. "
+        "Please also check the tagging record of this asset.")
     assert resp["finalverdict"] == "FAIL" and resp["finalverdict_reason"] == TAG_CHECKS
     assert resp["msg"] == sentence
     for key in TAG_CHECKS:
         check = resp["checks"][key]
-        assert (check["tagging"], check["audit"], check["reason"]) == ("No tag visible", "No tag visible", sentence)
+        assert (check["tagging"], check["audit"], check["reason"]) == ("Not clearly visible", "Not clearly visible", sentence)
     assert statuses(resp)["assetmatch"] == "PASS"
 
 
@@ -381,12 +383,12 @@ def test_unread_audit_tag_and_no_tagging_tag_is_one_sentence(fake_gemini, fake_s
     )
     resp = post(body).json()
     sentence = (
-        "The tag in the audit photos could not be read, and no tag is visible in the tagging photos. "
-        "Upload a clear close-up of the tag. The tagging record of this asset also needs to be corrected.")
+        "The tag in the audit photos could not be read, and no tag could be seen clearly in the tagging photos. "
+        "Upload a clear close-up of the tag. Please also check the tagging record of this asset.")
     assert resp["finalverdict_reason"] == TAG_CHECKS
     assert resp["msg"] == sentence
     tag = resp["checks"]["tagnumber"]
-    assert (tag["tagging"], tag["audit"]) == ("No tag visible", "Not readable")
+    assert (tag["tagging"], tag["audit"]) == ("Not clearly visible", "Not readable")
     assert resp["checks"]["tagposition"]["reason"] == sentence
 
 
@@ -634,6 +636,57 @@ def test_small_serial_difference_does_not_fail(fake_gemini, fake_scan):
     body = standard_case(fake_gemini, fake_scan, tagging={"serial_number": "5CD2479STB"},
                          audit={"serial_number": "5CD2479ST8"})
     assert post(body).json()["finalverdict"] == "PASS"
+
+
+def maker_label(fake_scan, body, tagging=None, audit=None):
+    """Scanned codes on the two photos that show the asset: tagging photo 2 and audit photo 1."""
+    for photo, code in ((body["TaggingImages"][1], tagging), (body["AuditImages"][0], audit)):
+        if code:
+            fake_scan.set(base64.b64decode(photo), code)
+    return body
+
+
+def maker_code_differs(tagging, audit):
+    return (f"The manufacturer label shows a different code: {tagging} in the tagging photos and {audit} in the "
+            "audit photos. Please check that it is the same asset.")
+
+
+@pytest.mark.parametrize("tagging, audit, shown", [
+    ("3klmnp7", "8klmnp7", ("3KLMNP7", "8KLMNP7")),  # one character is enough: a scan is exact
+    ("5CD1111AAA,1A2B3CD#ABC,15-xx0000AA", "5CD2222BBB,1A2B3CD#ABC,15-xx0000AA", ("5CD1111AAA", "5CD2222BBB")),
+])
+def test_same_tag_on_an_asset_with_another_maker_code_is_a_review(fake_gemini, fake_scan, tagging, audit, shown):
+    body = maker_label(fake_scan, standard_case(fake_gemini, fake_scan), tagging, audit)
+    resp = post(body).json()
+    assert resp["finalverdict"] == "REVIEW" and resp["finalverdict_reason"] == ["assetmatch"]
+    assert resp["msg"] == resp["checks"]["assetmatch"]["reason"] == maker_code_differs(*shown)
+    assert all(statuses(resp)[key] == "PASS" for key in SIX_CHECKS if key != "assetmatch")
+
+
+@pytest.mark.parametrize("tagging, audit", [
+    ("3klmnp7", "3KLMNP7"), ("3KLMNP7", None), (None, "3KLMNP7"), ("3KLMNP7", "5CD1111AAA"),
+    ("https://example.com/AB12", "https://example.com/CD34"), ("5397184000000", "5397184000017"),
+])
+def test_maker_codes_that_cannot_be_compared_change_nothing(fake_gemini, fake_scan, tagging, audit):
+    resp = post(maker_label(fake_scan, standard_case(fake_gemini, fake_scan), tagging, audit)).json()
+    assert resp["finalverdict"] == "PASS" and resp["checks"]["assetmatch"]["reason"] == SAME_ASSET_REASON
+
+
+def test_maker_code_never_softens_a_different_asset(fake_gemini, fake_scan):
+    body = standard_case(fake_gemini, fake_scan, same_asset="different", same_asset_reason=NOTEBOOK_REASON)
+    resp = post(maker_label(fake_scan, body, "3KLMNP7", "8QRSTV2")).json()
+    assert resp["finalverdict"] == "FAIL" and resp["finalverdict_reason"] == ASSET_CHECKS
+    assert resp["msg"] == f"{DIFFERENT} {NOTEBOOK_REASON}"
+
+
+def test_asset_tags_with_letters_are_not_called_maker_codes(fake_gemini, fake_scan):
+    body = standard_case(fake_gemini, fake_scan, scan=False, photo_entries=entries(
+        T1=tag_photo("TAGGING PHOTO 1", "AB12345"), A2=tag_photo("AUDIT PHOTO 2", "CD67890")))
+    fake_scan.set(base64.b64decode(body["TaggingImages"][0]), "AB12345")
+    fake_scan.set(base64.b64decode(body["AuditImages"][1]), "CD67890")
+    resp = post(body).json()
+    assert statuses(resp)["tagnumber"] == "FAIL" and statuses(resp)["assetmatch"] == "PASS"
+    assert "manufacturer" not in resp["msg"]
 
 
 def test_asset_that_cannot_be_confirmed_is_a_review(fake_gemini, fake_scan):
@@ -1062,25 +1115,61 @@ def test_one_clear_tagging_photo_without_a_tag_still_fails(fake_gemini, fake_sca
     resp = post(body).json()
     assert resp["finalverdict"] == "FAIL" and resp["finalverdict_reason"] == TAG_CHECKS
     assert resp["msg"] == NO_TAGGING_TAG
-    assert resp["checks"]["tagtamper"]["tagging"] == "No tag visible"
+    assert resp["checks"]["tagtamper"]["tagging"] == "Not clearly visible"
+
+
+def audit_tag_blurred(photos_are):
+    return f"The tag could not be seen clearly because {photos_are} blurred. Upload a clear close-up of the tag."
+
+
+def test_tag_that_a_blurred_audit_photo_may_hide_is_not_called_missing(fake_gemini, fake_scan):
+    """One clear audit photo without a tag and one blurred photo: the tag may be in the blurred one."""
+    body = standard_case(fake_gemini, fake_scan, scan=False,
+                         photo_entries=entries(A2=photo_entry("AUDIT PHOTO 2", blurred=True)),
+                         audit=NO_TAG_SIDE, position_change="moved", label="replaced")
+    sentence = audit_tag_blurred("audit photo 2 is")
+    for request in (body, {**body, "TagNumber": TAG}):
+        resp = post(request).json()
+        assert resp["finalverdict"] == "FAIL" and resp["finalverdict_reason"] == TAG_CHECKS
+        assert resp["msg"] == sentence
+        for key in TAG_CHECKS:
+            check = resp["checks"][key]
+            assert (check["status"], check["audit"], check["reason"]) == ("FAIL", "Not clearly visible", sentence)
+        assert (resp["checks"]["tagnumber"]["tagging"], resp["checks"]["tagnumber"]["audit_source"]) == (TAG, None)
+        assert resp["upload_issues"] == ["Audit photo 2 is blurred, so small details may not be visible."]
+
+
+def test_no_tag_at_both_times_keeps_the_combined_sentence_with_a_blurred_audit_photo(fake_gemini, fake_scan):
+    body = standard_case(
+        fake_gemini, fake_scan, scan=False,
+        photo_entries=entries(T1=photo_entry("TAGGING PHOTO 1"), A2=photo_entry("AUDIT PHOTO 2", blurred=True)),
+        tagging=NO_TAG_SIDE, audit=NO_TAG_SIDE, position_change="cannot_tell", label="cannot_tell",
+    )
+    resp = post(body).json()
+    assert resp["finalverdict"] == "FAIL" and resp["finalverdict_reason"] == TAG_CHECKS
+    assert resp["msg"] == (
+        "No tag could be seen clearly in the tagging photos or in the audit photos. Upload a close-up of the tag. "
+        "Please also check the tagging record of this asset.")
+    assert all(resp["checks"][key]["audit"] == "Not clearly visible" for key in TAG_CHECKS)
 
 
 def test_no_tag_seen_in_blurred_audit_photos_still_fails(fake_gemini, fake_scan):
-    """The auditor can retake the audit photos, so a missing audit tag always asks for a close-up."""
+    """The auditor can retake the audit photos, so a tag that was not seen always asks for a close-up."""
     blurred_audit = {
         "A1": photo_entry("AUDIT PHOTO 1", blurred=True), "A2": photo_entry("AUDIT PHOTO 2", blurred=True)}
     body = standard_case(fake_gemini, fake_scan, scan=False, photo_entries=entries(**blurred_audit),
                          audit=NO_TAG_SIDE, position_change="cannot_tell", label="cannot_tell")
     resp = post(body).json()
     assert resp["finalverdict"] == "FAIL" and resp["finalverdict_reason"] == [*TAG_CHECKS, "assetcondition"]
-    assert resp["msg"] == f"{NO_AUDIT_TAG} {BLURRED_AUDIT}"
+    assert resp["msg"] == f"{audit_tag_blurred('audit photos 1 and 2 are')} {BLURRED_AUDIT}"
 
     # Blurred at both times: the auditor is asked for clear photos, and the tagging record is not blamed.
     body = standard_case(fake_gemini, fake_scan, scan=False, **lost_in_blur(audit=NO_TAG_SIDE, photo_entries=entries(
         T1=photo_entry("TAGGING PHOTO 1", blurred=True), T2=photo_entry("TAGGING PHOTO 2", blurred=True),
         **blurred_audit)))
     resp = post(body).json()
-    assert resp["finalverdict"] == "FAIL" and resp["msg"] == f"{NO_AUDIT_TAG} {BLURRED_AUDIT}"
+    assert resp["finalverdict"] == "FAIL"
+    assert resp["msg"] == f"{audit_tag_blurred('audit photos 1 and 2 are')} {BLURRED_AUDIT}"
 
 
 def test_a_move_or_another_label_is_not_judged_from_blurred_tagging_photos(fake_gemini, fake_scan):

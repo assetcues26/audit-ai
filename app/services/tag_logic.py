@@ -8,7 +8,8 @@ registered digits inside a longer printed code. The table:
   any vision read      PASS      REVIEW                      FAIL
 
 The check passes on the tag number only. A decoded value that is some other code (a maker's
-serial barcode) is set aside and never decides: see `set_aside_in_both`.
+serial barcode) is set aside and never decides: see `set_aside_in_both`. The codes of the manufacturer
+label are compared for the asset check only: see `maker_codes`.
 
 Two rules come before the table:
 - two clearly different tag numbers in the photos of one slot always fail (`two_tags`);
@@ -25,11 +26,14 @@ from app.core.constants import FAIL, PASS, REVIEW
 DECODE = "decode"
 VISION = "vision"
 
-NO_AUDIT_TAG = "No tag is visible in the audit photos. Upload a close-up of the tag."
+# Gemini can miss a small tag in a clear photo, so these sentences never say that there is no tag
+# (docs/AUDIT_LOGIC.md section 6).
+NO_TAG_SHOWN = "Not clearly visible"  # the value shown for a time in which no tag was seen
+NO_AUDIT_TAG = "No tag could be seen clearly in the audit photos. Upload a close-up of the tag."
 AUDIT_TAG_UNREADABLE = "The tag in the audit photos could not be read. Upload a clear close-up of the tag."
 NO_TAGGING_TAG = (
-    "No tag is visible in the tagging photos, so the tag could not be compared. "
-    "The tagging record of this asset needs to be corrected."
+    "No tag could be seen clearly in the tagging photos, so the tag could not be compared. "
+    "Please check the tagging record of this asset."
 )
 TAGGING_TAG_UNREADABLE = (
     "The tag number in the tagging photos could not be read, so it could not be compared with the tag at audit."
@@ -37,12 +41,12 @@ TAGGING_TAG_UNREADABLE = (
 # Both slots lack a tag: one sentence says both, so the auditor does not fail a second time for the
 # tagging side after fixing the audit side.
 NO_TAG_EITHER = (
-    "No tag is visible in the tagging photos or in the audit photos. Upload a close-up of the tag. "
-    "The tagging record of this asset also needs to be corrected."
+    "No tag could be seen clearly in the tagging photos or in the audit photos. Upload a close-up of the tag. "
+    "Please also check the tagging record of this asset."
 )
 AUDIT_TAG_UNREADABLE_NO_TAGGING_TAG = (
-    "The tag in the audit photos could not be read, and no tag is visible in the tagging photos. "
-    "Upload a clear close-up of the tag. The tagging record of this asset also needs to be corrected."
+    "The tag in the audit photos could not be read, and no tag could be seen clearly in the tagging photos. "
+    "Upload a clear close-up of the tag. Please also check the tagging record of this asset."
 )
 
 # The camera app's date stamp ("10-Oct-2026", "19/09/2026", "2026-09-19") is never a tag.
@@ -53,6 +57,8 @@ _DATE_STAMP_RE = re.compile(
 _TAG_LIKE_RE = re.compile(r"^(?=(?:[^0-9]*[0-9]){4})[A-Za-z0-9][A-Za-z0-9/._-]{3,19}$")
 # A leading digit + a run of >=3 zeros + suffix: a read may miscount the zeros.
 _TAG_ZERO_RUN_RE = re.compile(r"^([1-9])(0{3,})(\d+)$")
+# A code on a manufacturer label: letters and digits mixed. Not a link, and not a plain number.
+_MAKER_CODE_RE = re.compile(r"(?=.*[A-Z])(?=.*[0-9])[A-Z0-9]{5,20}")
 
 
 def is_tag_like(value) -> bool:
@@ -228,6 +234,34 @@ def set_aside_in_both(
     )
 
 
+def maker_codes(scanned, tag_numbers) -> list[str]:
+    """The manufacturer codes among the values scanned in one slot, in capitals (AUDIT_LOGIC.md section 8).
+
+    Some makers put several values in one code, with commas (serial number, product number, model):
+    only the first one counts. `tag_numbers` are all known tag numbers of the audit: a code that is
+    one of them, or has the same form, is the asset tag and is left out.
+    """
+    tags = [str(t).strip().upper() for t in tag_numbers if str(t or "").strip()]
+    codes: list[str] = []
+    for value in scanned:
+        code = str(value or "").split(",", 1)[0].strip().upper()
+        if code in codes or not _MAKER_CODE_RE.fullmatch(code) or any(_is_the_tag(code, t) for t in tags):
+            continue
+        codes.append(code)
+    return codes
+
+
+def different_maker_codes(tagging: list[str], audit: list[str]) -> tuple[str, str] | None:
+    """The two manufacturer codes that differ between the slots, or None.
+
+    A code found in both slots means the same asset. Codes of another length are another kind of
+    code (a part number beside a serial number) and are not compared.
+    """
+    if set(tagging) & set(audit):
+        return None
+    return next(((t, a) for t in tagging for a in audit if len(t) == len(a)), None)
+
+
 def reading_source(value, readings: list[TagReading]) -> str | None:
     """Where a shown tag number came from: "decoded" (barcode), "vision" (read), or None."""
     value = str(value or "").strip()
@@ -315,6 +349,8 @@ def decide_tag_number(
         + (f" registered={registered}" if registered else "")
         + (f" other codes set aside={[ _src(r) for r in other_codes ]}" if other_codes else "")
     )
+    # Shown when no number was read in the tagging photos: never an empty value.
+    unread_tagging = "Not readable" if tagging_tag_visible else NO_TAG_SHOWN
 
     # 1. Two different tag numbers in one slot: its photos do not show one asset's tag. The audit
     #    slot comes first, because the auditor can fix it.
@@ -328,7 +364,7 @@ def decide_tag_number(
                 f"The audit photos show two different tag numbers ({both}). "
                 f"Upload photos of one asset only."
             )
-            shown_t, shown_a = (tagging[0].value if tagging else None), both
+            shown_t, shown_a = (tagging[0].value if tagging else unread_tagging), both
         else:
             reason = (
                 f"The tagging photos show two different tag numbers ({both}). "
@@ -350,8 +386,8 @@ def decide_tag_number(
             shown = "Not readable"
         else:
             reason = NO_TAG_EITHER if no_tagging_tag else NO_AUDIT_TAG
-            shown = "No tag visible"
-        shown_t = "No tag visible" if no_tagging_tag else (tagging[0].value if tagging else None)
+            shown = NO_TAG_SHOWN
+        shown_t = tagging[0].value if tagging else unread_tagging
         return TagDecision(
             FAIL, shown_t, shown, reason,
             f"{detail_base} -> nothing read at audit"
@@ -362,7 +398,7 @@ def decide_tag_number(
     # 3. No tag at all in the tagging photos: there is nothing to compare the audit tag with.
     if not tagging and not tagging_tag_visible:
         return TagDecision(
-            FAIL, "No tag visible", audit[0].value, NO_TAGGING_TAG,
+            FAIL, NO_TAG_SHOWN, audit[0].value, NO_TAGGING_TAG,
             f"{detail_base} -> no tag visible at tagging -> FAIL",
             vision_slots=vision_slots,
         )

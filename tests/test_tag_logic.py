@@ -2,8 +2,8 @@
 
 from app.core.constants import FAIL, PASS, REVIEW
 from app.services.tag_logic import (
-    DECODE, VISION, TagReading, decide_tag_number, edit_distance, is_tag_like, numbers_match,
-    reading_source, set_aside_in_both, split_other_codes, two_tags,
+    DECODE, VISION, TagReading, decide_tag_number, different_maker_codes, edit_distance, is_tag_like,
+    maker_codes, numbers_match, reading_source, set_aside_in_both, split_other_codes, two_tags,
 )
 
 TAG = "1000856200"
@@ -17,6 +17,27 @@ def decide(tagging, audit, registered=None, tv=True, av=True):
     return decide_tag_number(
         tagging, audit, registered=registered, tagging_tag_visible=tv, audit_tag_visible=av
     )
+
+
+class TestMakerCodes:
+    def test_letters_and_digits_only_in_capitals(self):
+        assert maker_codes(["3klmnp7", "3KLMNP7"], []) == ["3KLMNP7"]
+        for other in ("https://example.com/3KLMNP7", "www.example.com/12", "5397184000000", "KEYBOARD", "A12", "AB 12345", "", None):
+            assert maker_codes([other], []) == []
+
+    def test_only_the_first_of_several_values_counts(self):
+        assert maker_codes(["5CD1111AAA,1A2B3CD#ABC,15-xx0000AA"], []) == ["5CD1111AAA"]
+
+    def test_the_asset_tag_is_never_a_maker_code(self):
+        assert maker_codes(["AB12345", "CD67890", "3KLMNP7"], ["ab12345"]) == ["3KLMNP7"]
+        assert maker_codes(["3KLMNP7"], [TAG, None, "Not readable"]) == ["3KLMNP7"]
+
+    def test_different_codes(self):
+        assert different_maker_codes(["3KLMNP7"], ["3KLMNP8"]) == ("3KLMNP7", "3KLMNP8")  # a scan is exact
+        assert different_maker_codes(["3KLMNP7"], ["3KLMNP7"]) is None
+        assert different_maker_codes(["3KLMNP7", "A1B2C3D4"], ["3KLMNP7", "Z9Y8X7W6"]) is None  # one in common
+        assert different_maker_codes(["3KLMNP7"], ["5CD1111AAA"]) is None  # another kind of code
+        assert different_maker_codes(["3KLMNP7"], []) is None and different_maker_codes([], ["3KLMNP7"]) is None
 
 
 class TestTable:
@@ -71,7 +92,7 @@ class TestUnreadable:
     def test_no_audit_tag_fails(self):
         d = decide([R(TAG)], [], av=False)
         assert d.status == FAIL
-        assert d.reason == "No tag is visible in the audit photos. Upload a close-up of the tag."
+        assert d.reason == "No tag could be seen clearly in the audit photos. Upload a close-up of the tag."
 
     def test_tagging_unreadable_without_registered_is_review(self):
         d = decide([], [R(TAG)], tv=True)
@@ -89,30 +110,40 @@ class TestUnreadable:
             d = decide([], [R(TAG)], registered=registered, tv=False)
             assert d.status == FAIL
             assert d.reason == (
-                "No tag is visible in the tagging photos, so the tag could not be compared. "
-                "The tagging record of this asset needs to be corrected.")
-            assert d.tagging == "No tag visible"
+                "No tag could be seen clearly in the tagging photos, so the tag could not be compared. "
+                "Please check the tagging record of this asset.")
+            assert d.tagging == "Not clearly visible"
 
     def test_no_tag_in_either_slot_is_one_sentence(self):
         d = decide([], [], tv=False, av=False)
         assert d.status == FAIL
         assert d.reason == (
-            "No tag is visible in the tagging photos or in the audit photos. Upload a close-up of the tag. "
-            "The tagging record of this asset also needs to be corrected.")
-        assert (d.tagging, d.audit) == ("No tag visible", "No tag visible")
+            "No tag could be seen clearly in the tagging photos or in the audit photos. Upload a close-up of the tag. "
+            "Please also check the tagging record of this asset.")
+        assert (d.tagging, d.audit) == ("Not clearly visible", "Not clearly visible")
 
     def test_unread_audit_tag_and_no_tagging_tag_is_one_sentence(self):
         d = decide([], [], tv=False, av=True)
         assert d.status == FAIL
         assert d.reason == (
-            "The tag in the audit photos could not be read, and no tag is visible in the tagging photos. "
-            "Upload a clear close-up of the tag. The tagging record of this asset also needs to be corrected.")
-        assert (d.tagging, d.audit) == ("No tag visible", "Not readable")
+            "The tag in the audit photos could not be read, and no tag could be seen clearly in the tagging photos. "
+            "Upload a clear close-up of the tag. Please also check the tagging record of this asset.")
+        assert (d.tagging, d.audit) == ("Not clearly visible", "Not readable")
 
     def test_unreadable_tagging_tag_is_not_a_missing_one(self):
         d = decide([], [], tv=True, av=False)
-        assert d.reason == "No tag is visible in the audit photos. Upload a close-up of the tag."
-        assert d.tagging is None
+        assert d.reason == "No tag could be seen clearly in the audit photos. Upload a close-up of the tag."
+        assert (d.status, d.tagging, d.audit) == (FAIL, "Not readable", "Not clearly visible")
+
+    def test_unreadable_tag_at_both_times_is_shown_for_both(self):
+        d = decide([], [], tv=True, av=True)
+        assert (d.status, d.tagging, d.audit) == (FAIL, "Not readable", "Not readable")
+        assert d.reason == "The tag in the audit photos could not be read. Upload a clear close-up of the tag."
+
+    def test_tagging_value_is_never_empty_when_audit_shows_two_tags(self):
+        for visible, shown in ((True, "Not readable"), (False, "Not clearly visible")):
+            d = decide([], [R("10000001"), R("20000002", photo=2)], tv=visible)
+            assert (d.status, d.tagging, d.audit) == (FAIL, shown, "10000001 and 20000002")
 
     def test_date_stamp_is_never_a_tag(self):
         d = decide([R(TAG)], [R("22-Oct-2026", VISION)], av=True)
