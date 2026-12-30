@@ -2,13 +2,15 @@
 
 from io import BytesIO
 
+import pytest
 from PIL import Image
 
 from app.core import config
 from app.core.constants import AUDIT, TAGGING
+from app.services import image_prep
 from app.services.image_hash import find_repeated_photos, find_reused_photos
 from app.services.image_prep import Photo, prepare_photo
-from tests.conftest import make_photo
+from tests.conftest import make_photo, png_header
 
 
 def prepared(data, slot=TAGGING, number=1):
@@ -37,6 +39,39 @@ def test_unreadable_and_oversized_files(monkeypatch):
     assert prepared(b"not an image").open_error == "not a readable image"
     monkeypatch.setattr(config, "MAX_IMAGE_MB", 0)
     assert prepared(make_photo(size=(320, 240))).open_error == "larger than 0 MB"
+
+
+def saved_as(kind: str, mode: str) -> bytes:
+    out = BytesIO()
+    image = Image.open(BytesIO(make_photo(size=(320, 240)))).convert(mode)
+    more = {"save_all": True, "append_images": [image.copy()]} if kind == "MPO" else {}
+    image.save(out, format=kind, **more)
+    return out.getvalue()
+
+
+def test_a_picture_with_too_many_pixels_is_dropped_before_it_is_opened():
+    # These files hold no picture at all. Without the limit the answer would be "not a readable image".
+    p = prepared(png_header(5000, 4001))
+    assert p.open_error == "larger than 20 megapixels"
+    assert not p.opened
+    assert prepared(png_header(5000, 4000)).open_error == "not a readable image"
+
+
+def test_the_usual_phone_photos_are_under_the_jpeg_limit():
+    for size in ((4032, 3024), (8064, 6048), (8160, 6120), (8192, 6144)):  # 12, 48 and 50 megapixels
+        assert size[0] * size[1] < image_prep.MAX_PIXELS_JPEG
+
+
+@pytest.mark.parametrize("kind, mode, limit", [
+    ("JPEG", "RGB", "jpeg"), ("JPEG", "L", "jpeg"), ("MPO", "RGB", "jpeg"),
+    ("JPEG", "CMYK", "other"), ("PNG", "RGB", "other"), ("PNG", "RGBA", "other"), ("WEBP", "RGB", "other"),
+])
+def test_which_limit_counts_for_which_format(monkeypatch, kind, mode, limit):
+    data = saved_as(kind, mode)
+    assert prepared(data).opened
+    monkeypatch.setattr(image_prep, "MAX_PIXELS_JPEG", 2_000_000 if limit == "other" else 0)
+    monkeypatch.setattr(image_prep, "MAX_PIXELS_OTHER", 2_000_000 if limit == "jpeg" else 0)
+    assert prepared(data).open_error == "larger than 0 megapixels"
 
 
 def test_exif_orientation_is_applied():

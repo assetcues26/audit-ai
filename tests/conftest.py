@@ -6,6 +6,8 @@ import base64
 import hashlib
 import json
 import os
+import struct
+import zlib
 from io import BytesIO
 
 # Must be set before any app module is imported: a developer's .env never changes test results.
@@ -16,6 +18,15 @@ from PIL import Image  # noqa: E402
 
 from app.core import config  # noqa: E402
 from app.services import barcode_scan, gemini_client  # noqa: E402
+
+
+def png_header(width: int, height: int) -> bytes:
+    """The start of a PNG of this size, without the picture itself: a few bytes, so a test needs no memory."""
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", b"") + chunk(b"IEND", b"")
 
 
 def make_photo(size=(640, 480), seed: int | None = None, color=None, shapes_seed: int | None = None) -> bytes:
@@ -59,6 +70,7 @@ class FakeGemini:
     def __init__(self):
         self.replies: dict[str, object] = {}
         self.calls: list[dict] = []
+        self.audit_text = "{}"  # the last reply of the audit call
 
     async def generate(self, label, model, parts, max_output_tokens, media_resolution=None, timeout_sec=None):
         attempt = sum(1 for c in self.calls if c["label"] == label)
@@ -73,6 +85,8 @@ class FakeGemini:
             "text": "\n".join(str(p) for p in parts if not isinstance(p, gemini_client.ImagePart)),
         })
         reply = self.replies.get(label)
+        if reply is None and label.startswith("tag_confirm_"):
+            reply = self._confirming(label.rsplit("_", 1)[1])
         if isinstance(reply, list):
             reply = reply[min(attempt, len(reply) - 1)]
         if callable(reply) and not isinstance(reply, Exception):
@@ -82,7 +96,17 @@ class FakeGemini:
         if reply is None:
             raise AssertionError(f"unexpected Gemini call: {label}")
         text = reply if isinstance(reply, str) else json.dumps(reply)
+        if label == "audit":
+            self.audit_text = text
         return text, {"input_tokens": 1000, "output_tokens": 100}
+
+    def _confirming(self, slot) -> dict:
+        """The tag confirmation call reads what the audit call read, unless a test sets its reply."""
+        read = [p["tag_number"] for p in json.loads(self.audit_text)["photos"] if p["photo"].startswith(slot.upper())]
+        return {"photos": [
+            {"photo": f"PHOTO {i}", "tag_visible": bool(n), "numbers": [n] if n and n != "UNREADABLE" else []}
+            for i, n in enumerate(read, start=1)
+        ]}
 
     def calls_for(self, label):
         return [c for c in self.calls if c["label"] == label]

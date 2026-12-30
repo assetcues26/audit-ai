@@ -15,6 +15,11 @@ from contextlib import contextmanager
 # megapixels. The preparation needs up to 8 bytes per pixel: about 210 MB when the room is full.
 ROOM_PIXELS = 26_000_000
 
+# The most pixels one photo may have. A picture with a tiny file can still need more memory than the
+# server has. The barcode scan of a JPEG needs about a third of the memory of other formats.
+MAX_PIXELS_JPEG = 55_000_000  # phone photos have 12 to 50 megapixels
+MAX_PIXELS_OTHER = 20_000_000
+
 _turn = threading.Lock()  # first come, first served: a waiting big photo is not overtaken by small ones
 _room = threading.Condition()
 _pixels_open = 0

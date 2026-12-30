@@ -16,7 +16,7 @@ from PIL import Image, ImageOps
 from app.core import config
 from app.core.constants import photo_label, photo_name, photo_short_id
 from app.services.image_hash import dhash
-from app.services.photo_memory import ROOM_PIXELS, room_for
+from app.services.photo_memory import MAX_PIXELS_JPEG, MAX_PIXELS_OTHER, ROOM_PIXELS, room_for
 
 logger = logging.getLogger("audit")
 
@@ -102,6 +102,12 @@ def is_frame_unusable(image) -> str | None:
     return None
 
 
+def _pixel_limit(image) -> int:
+    """MPO is a phone JPEG with a second picture in it. A CMYK JPEG cannot be scanned in black and white."""
+    jpeg = image.format in ("JPEG", "MPO") and image.mode != "CMYK"
+    return MAX_PIXELS_JPEG if jpeg else MAX_PIXELS_OTHER
+
+
 def prepare_photo(photo: Photo) -> Photo:
     """Fill in the prepared fields of one photo. Never raises: a bad photo gets open_error."""
     raw = photo.original
@@ -116,6 +122,10 @@ def prepare_photo(photo: Photo) -> Photo:
     try:
         with Image.open(BytesIO(raw)) as opened:  # reads only the header: the size is known already
             full_size = opened.size
+            limit = _pixel_limit(opened)
+            if opened.width * opened.height > limit:
+                photo.open_error = f"larger than {limit // 1_000_000} megapixels"
+                return photo
             if opened.width * opened.height > ROOM_PIXELS:
                 # JPEG only: a photo bigger than the whole room is opened at half width and height.
                 opened.draft(None, (opened.width // 2, opened.height // 2))

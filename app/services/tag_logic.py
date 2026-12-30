@@ -34,22 +34,9 @@ VISION = "vision"
 NO_TAG_SHOWN = "Not clearly visible"  # the value shown for a time in which no tag was seen
 NO_AUDIT_TAG = "No tag could be seen clearly in the audit photos. Upload a close-up of the tag."
 AUDIT_TAG_UNREADABLE = "The tag in the audit photos could not be read. Upload a clear close-up of the tag."
-NO_TAGGING_TAG = (
-    "No tag could be seen clearly in the tagging photos, so the tag could not be compared. "
-    "Please check the tagging record of this asset."
-)
+NO_TAGGING_TAG = "No tag could be seen clearly in the tagging photos, so the tag was not checked."
 TAGGING_TAG_UNREADABLE = (
     "The tag number in the tagging photos could not be read, so it could not be compared with the tag at audit."
-)
-# Both slots lack a tag: one sentence says both, so the auditor does not fail a second time for the
-# tagging side after fixing the audit side.
-NO_TAG_EITHER = (
-    "No tag could be seen clearly in the tagging photos or in the audit photos. Upload a close-up of the tag. "
-    "Please also check the tagging record of this asset."
-)
-AUDIT_TAG_UNREADABLE_NO_TAGGING_TAG = (
-    "The tag in the audit photos could not be read, and no tag could be seen clearly in the tagging photos. "
-    "Upload a clear close-up of the tag. Please also check the tagging record of this asset."
 )
 
 # The camera app's date stamp ("10-Oct-2026", "19/09/2026", "2026-09-19") is never a tag.
@@ -121,7 +108,7 @@ class TagReading:
 
 @dataclass
 class TagDecision:
-    status: str
+    status: str | None  # None: the tagging photos show no tag, so the tag is not checked
     tagging: str | None
     audit: str | None
     reason: str
@@ -445,7 +432,20 @@ def _decide(
     # Shown when no number was read in the tagging photos: never an empty value.
     unread_tagging = "Not readable" if tagging_tag_visible else NO_TAG_SHOWN
 
-    # 1. Two different tag numbers in one slot: its photos do not show one asset's tag. The audit
+    # 1. The tagging photos show no tag: some assets have none when they are tagged. The tag is then not
+    #    checked at audit, whatever the audit photos show. Only a registered number is still compared
+    #    with a number that was read at audit.
+    no_tagging_tag = not tagging and not tagging_tag_visible
+    if no_tagging_tag and not (registered and audit):
+        return TagDecision(
+            None, NO_TAG_SHOWN,
+            audit[0].value if audit else "Not readable" if audit_tag_visible else NO_TAG_SHOWN,
+            NO_TAGGING_TAG,
+            f"{detail_base} -> no tag visible at tagging -> not checked",
+            vision_slots=vision_slots,
+        )
+
+    # 2. Two different tag numbers in one slot: its photos do not show one asset's tag. The audit
     #    slot comes first, because the auditor can fix it.
     for slot, reads in (("audit", audit_all), ("tagging", tagging_all)):
         pair = two_tags(reads)
@@ -470,30 +470,14 @@ def _decide(
             vision_slots=vision_slots,
         )
 
-    # 2. Nothing read at audit: the auditor can fix this. When the tagging photos show no tag
-    #    either, one sentence says both.
+    # 3. A tag at tagging and nothing read at audit: the auditor can fix this.
     if not audit:
-        no_tagging_tag = not tagging and not tagging_tag_visible
-        if audit_tag_visible:
-            reason = AUDIT_TAG_UNREADABLE_NO_TAGGING_TAG if no_tagging_tag else AUDIT_TAG_UNREADABLE
-            shown = "Not readable"
-        else:
-            reason = NO_TAG_EITHER if no_tagging_tag else NO_AUDIT_TAG
-            shown = NO_TAG_SHOWN
-        shown_t = tagging[0].value if tagging else unread_tagging
         return TagDecision(
-            FAIL, shown_t, shown, reason,
-            f"{detail_base} -> nothing read at audit"
-            + (", no tag visible at tagging" if no_tagging_tag else "") + " -> FAIL",
+            FAIL, tagging[0].value if tagging else unread_tagging,
+            "Not readable" if audit_tag_visible else NO_TAG_SHOWN,
+            AUDIT_TAG_UNREADABLE if audit_tag_visible else NO_AUDIT_TAG,
+            f"{detail_base} -> nothing read at audit -> FAIL",
             rereadable=audit_tag_visible, vision_slots=vision_slots,
-        )
-
-    # 3. No tag at all in the tagging photos: there is nothing to compare the audit tag with.
-    if not tagging and not tagging_tag_visible:
-        return TagDecision(
-            FAIL, NO_TAG_SHOWN, audit[0].value, NO_TAGGING_TAG,
-            f"{detail_base} -> no tag visible at tagging -> FAIL",
-            vision_slots=vision_slots,
         )
 
     # 4. A registered number is the reference when it is sent.
@@ -502,11 +486,14 @@ def _decide(
         if audit_ok:
             a = audit_ok[0]
             if not tagging:
+                at_tagging = (
+                    "No tag could be seen clearly in the tagging photos." if no_tagging_tag
+                    else "The tag in the tagging photos could not be read."
+                )
                 return TagDecision(
-                    PASS, "Not readable", a.value,
-                    "The tag number in the audit photos matches the registered tag number. "
-                    "The tag in the tagging photos could not be read.",
-                    f"{detail_base} -> audit {_src(a)} = registered, tagging unread -> PASS",
+                    PASS, unread_tagging, a.value,
+                    f"The tag number in the audit photos matches the registered tag number. {at_tagging}",
+                    f"{detail_base} -> audit {_src(a)} = registered, tagging: {unread_tagging} -> PASS",
                     vision_slots=vision_slots,
                 )
             tagging_ok = [t for t in tagging if t.matches_registered(registered) or t.matches(a)]
@@ -528,7 +515,7 @@ def _decide(
             )
         # The audit tag does not match the registered number.
         a = min(audit, key=lambda r: digit_difference(r.value, registered) or 99)
-        shown_t = tagging[0].value if tagging else "Not readable"
+        shown_t = tagging[0].value if tagging else unread_tagging
         if a.source == VISION and is_near_miss(a.value, registered):
             return TagDecision(
                 REVIEW, shown_t, a.value,

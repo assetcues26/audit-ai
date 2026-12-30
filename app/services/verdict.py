@@ -1,13 +1,17 @@
 """Verdict (code only): every check's status, then finalverdict, finalverdict_reason and msg.
 
 Rules (docs/AUDIT_LOGIC.md):
-- FAIL when something is wrong, or the photos lack what the audit needs: no tag, no asset, only
+- FAIL when something is wrong, or the photos lack what the audit needs: no tag at audit, no asset, only
   the packaging box, two different tag numbers or two different objects in one slot.
+- No tag in the tagging photos: some assets have none when they are tagged. The tag checks are not made
+  (status null, no error), and the other checks decide.
 - REVIEW only for a near-miss tag read, a tag with two numbers of which only one could be compared,
   a tagging tag that cannot be read, tagging photos that do
   not show the asset or the tag's place, tagging photos too blurred to show the tag or to compare
   the condition, a tag at another spot on the same part of the asset, and a comparison Gemini could
   not make.
+- A tag number that was read and not scanned passes only when the photos of that time alone show it
+  too (`AuditContext.looks`, services/tag_confirm.py).
 - A Gemini processing error is never a verdict: the check's status is null, finalverdict is FAIL
   with checks_incomplete, and msg says it is a processing issue.
 - A different asset in the audit photos fails every check that compares the two, with the one
@@ -35,9 +39,8 @@ from app.core.constants import (
 )
 from app.services.single_call import UNNAMED_OBJECT, asset_is_packaging
 from app.services.tag_logic import (
-    AUDIT_TAG_UNREADABLE_NO_TAGGING_TAG, DECODE, NO_AUDIT_TAG, NO_TAG_EITHER, NO_TAG_SHOWN, NO_TAGGING_TAG,
-    VISION, TagReading, decide_tag_number, different_maker_codes, edit_distance, is_tag_like, maker_codes,
-    numbers_match, reading_source,
+    DECODE, NO_AUDIT_TAG, NO_TAG_SHOWN, NO_TAGGING_TAG, VISION, TagReading, decide_tag_number,
+    different_maker_codes, edit_distance, is_tag_like, maker_codes, numbers_match, reading_source,
 )
 from app.utils.text import as_sentence, join_sentences, sanitize_output
 
@@ -105,6 +108,7 @@ class AuditContext:
     reused: list = field(default_factory=list)
     repeated: list = field(default_factory=list)  # the same photo twice in one time: a note only
     reread: dict = field(default_factory=dict)  # slot -> [TagReading]
+    looks: dict = field(default_factory=dict)  # slot -> TagLook, when the tag confirmation call ran
     tag_decision: object = None
     # The times whose photos are all black or blank. When any is listed, no Gemini call was made.
     blank_slots: list = field(default_factory=list)
@@ -161,29 +165,82 @@ def _call_failed(ctx) -> bool:
 
 
 # --- tag readings -----------------------------------------------------------------------------
+def _gemini_saw_tag(ctx: AuditContext, slot: str) -> bool:
+    """The audit call saw a tag in a slot, or read a number there."""
+    if ctx.reply and ctx.reply[slot]["tag_visible"]:
+        return True
+    return any(p.slot == slot and (p.seen or {}).get("tag_number") for p in ctx.photos)
+
+
+def _all_blurred(ctx: AuditContext, slot: str) -> bool:
+    sent = [p for p in ctx.photos if p.slot == slot and p.sendable]
+    return bool(sent) and all((p.seen or {}).get("blurred") for p in sent)
+
+
+def _only_other_barcodes(ctx: AuditContext) -> bool:
+    """True when Gemini saw no tag in the tagging photos. A code that was scanned there is then another
+    barcode (of the shop or the maker), not the tag of the asset (docs/AUDIT_LOGIC.md section 6).
+
+    Not when the audit call gave no answer, or when every tagging photo is blurred: then the scan can
+    have found a tag that Gemini could not see.
+    """
+    return bool(ctx.reply) and not _gemini_saw_tag(ctx, TAGGING) and not _all_blurred(ctx, TAGGING)
+
+
 def slot_readings(ctx: AuditContext, slot: str) -> list[TagReading]:
     """Every tag number found for a slot: zxing decodes of its photos, then Gemini's reads."""
+    look = ctx.looks.get(slot)
+    dropped = look is not None and look.result.ok and not look.confirmed
+    if dropped and not look.readings:
+        # No tag number can be read in these photos. A code that was scanned in them was already set
+        # aside as another code (a maker's barcode): it does not take the place of the tag.
+        return []
     reads: list[TagReading] = []
     photos = [p for p in ctx.photos if p.slot == slot]
     for p in photos:
         for code in p.codes:
             reads.append(TagReading(code["value"], DECODE, p.name, qr=code["format"] == "QRCODE"))
+    if slot == TAGGING and _only_other_barcodes(ctx):
+        # The registered number is the tag, also when Gemini missed it.
+        registered = getattr(ctx.req, "tag_number", None)
+        reads = [r for r in reads if r.matches_registered(registered)]
     for p in photos:
         number = (p.seen or {}).get("tag_number")
         if number and number != "UNREADABLE":
             reads.append(TagReading(number, VISION, p.name))
     reads.extend(ctx.reread.get(slot, []))
+    if dropped:
+        reads.extend(look.readings)
     return reads
+
+
+def drop_tag_answers(ctx: AuditContext, slot: str) -> None:
+    """The photos of a slot alone do not show the tag number that the audit call wrote for them: its
+    answers about the tag at that time are not used (docs/AUDIT_LOGIC.md section 6).
+
+    When no tag can be seen in the audit photos at all, its place and its label are dropped too. A
+    tagging tag counts as visible but not readable, which is a REVIEW: the audit call did see a tag
+    there, and those photos cannot be retaken.
+    """
+    visible = ctx.looks[slot].visible or slot == TAGGING
+    for p in ctx.photos:
+        if p.slot == slot and p.seen and p.seen.get("tag_number"):
+            p.seen["tag_number"] = "UNREADABLE" if visible else None
+    side = ctx.reply[slot]
+    side["tag_visible"] = visible
+    if not visible:
+        side["tag_position"] = side["label_condition"] = None
+
+
+def _confirm_error(ctx: AuditContext) -> str | None:
+    """Why the tag confirmation call failed, or None."""
+    return next((look.result.error for look in ctx.looks.values() if not look.result.ok), None)
 
 
 def _tag_seen(ctx: AuditContext, slot: str) -> bool:
     """A tag was seen in a slot: the audit call saw one, or a tag-like number was found
     (a maker's website QR code does not count)."""
-    if ctx.reply and ctx.reply[slot]["tag_visible"]:
-        return True
-    if any(p.slot == slot and (p.seen or {}).get("tag_number") for p in ctx.photos):
-        return True
-    return any(is_tag_like(r.value) for r in slot_readings(ctx, slot))
+    return _gemini_saw_tag(ctx, slot) or any(is_tag_like(r.value) for r in slot_readings(ctx, slot))
 
 
 def _tag_lost_in_blur(ctx: AuditContext) -> bool:
@@ -193,9 +250,7 @@ def _tag_lost_in_blur(ctx: AuditContext) -> bool:
     counts as visible but not readable, which is a REVIEW. For the tagging photos only: the auditor
     can retake the audit photos, and is asked for a close-up of the tag.
     """
-    sent = [p for p in ctx.photos if p.slot == TAGGING and p.sendable]
-    blurred = bool(sent) and all((p.seen or {}).get("blurred") for p in sent)
-    return blurred and not _tag_seen(ctx, TAGGING)
+    return _all_blurred(ctx, TAGGING) and not _tag_seen(ctx, TAGGING)
 
 
 def tag_visible(ctx: AuditContext, slot: str) -> bool:
@@ -208,10 +263,9 @@ def _audit_tag_blurred(ctx: AuditContext) -> str | None:
     """The sentence for a tag that was not seen at audit while an audit photo is blurred, or None.
 
     The tag may be in the blurred photo, so the sentence names that photo. It is still a FAIL:
-    the auditor can take the photo again. When the tagging photos show no tag either, the sentence
-    about both times (NO_TAG_EITHER) is kept.
+    the auditor can take the photo again.
     """
-    if _tag_seen(ctx, AUDIT) or not tag_visible(ctx, TAGGING):
+    if _tag_seen(ctx, AUDIT):
         return None
     numbers = [str(p.number) for p in ctx.photos if p.slot == AUDIT and (p.seen or {}).get("blurred")]
     if not numbers:
@@ -413,20 +467,16 @@ def _different_asset_and_tag(ctx) -> str | None:
 
 
 # --- tag checks -------------------------------------------------------------------------------
-def _missing_tag_reason(ctx, a_vis: bool, t_vis: bool) -> str | None:
-    """The reason of the tag position and tag tamper checks when a slot shows no tag, or None.
+def _missing_tag(ctx, a_vis: bool, t_vis: bool) -> tuple[str | None, str] | None:
+    """(status, reason) of the tag position and tag tamper checks when a slot shows no tag, or None.
 
-    When both slots lack a tag (or the audit tag is unread and the tagging photos show none), the
-    tag number check gives one sentence that says both: the same sentence is used here, so `msg`
-    says it once.
+    No tag at tagging: there is nothing to compare, so the check is not made (status None). A tag at
+    tagging and none at audit: FAIL.
     """
-    if not a_vis:
-        return (_audit_tag_blurred(ctx) or NO_AUDIT_TAG) if t_vis else NO_TAG_EITHER
     if not t_vis:
-        decision = ctx.tag_decision
-        if decision is not None and decision.reason == AUDIT_TAG_UNREADABLE_NO_TAGGING_TAG:
-            return AUDIT_TAG_UNREADABLE_NO_TAGGING_TAG
-        return NO_TAGGING_TAG
+        return None, NO_TAGGING_TAG
+    if not a_vis:
+        return FAIL, _audit_tag_blurred(ctx) or NO_AUDIT_TAG
     return None
 
 
@@ -450,6 +500,9 @@ def _tagnumber(ctx, decisions) -> dict:
             return _with_sources(ctx, _check(PASS, d.tagging, d.audit, d.reason, **extra))
         decisions["tagnumber"] = "audit call failed -> incomplete"
         return _with_sources(ctx, _incomplete_check("audit", **extra))
+    if d.status == PASS and _confirm_error(ctx):
+        decisions["tagnumber"] = d.detail + " (the tag confirmation call failed) -> incomplete"
+        return _with_sources(ctx, _incomplete_check("tag number check", **extra))
     decisions["tagnumber"] = d.detail
     reason = d.reason
     if reason == NO_AUDIT_TAG:
@@ -471,9 +524,9 @@ def _tagposition(ctx, decisions) -> dict:
     shown_a = _cap(a_pos) if a_pos else ("Not shown" if a_vis else NO_TAG_SHOWN)
     # A slot with no tag says so, also when the asset is a different one.
     different = _different_asset_and_tag(ctx) if (a_vis and t_vis) else None
-    missing = _missing_tag_reason(ctx, a_vis, t_vis)
+    missing = _missing_tag(ctx, a_vis, t_vis)
     if missing:
-        status, reason = FAIL, missing
+        status, reason = missing
     elif different:
         status, reason = FAIL, different
     elif change == "moved":
@@ -590,9 +643,9 @@ def _tagtamper(ctx, decisions) -> dict:
     replaced = False
     # A slot with no tag says so, also when the asset is a different one.
     different = _different_asset_and_tag(ctx) if (a_vis and t_vis) else None
-    missing = _missing_tag_reason(ctx, a_vis, t_vis)
+    missing = _missing_tag(ctx, a_vis, t_vis)
     if missing:
-        status, reason = FAIL, missing
+        status, reason = missing
     elif different:
         status, reason = FAIL, different
     elif label == LABEL_REPLACED:
@@ -971,10 +1024,13 @@ def build_response(ctx: AuditContext) -> tuple[dict, dict]:
     incomplete_sentences = []
     for key in CHECK_KEYS:
         check = checks.get(key)
-        if check is not None and check["status"] is None:
+        # A tag check that is not made (no tag at tagging) has no status either, but nothing went wrong.
+        if check is not None and check["status"] is None and check["reason"] != NO_TAGGING_TAG:
             incomplete_sentences.append(check["reason"])
     if _call_failed(ctx):
         errors.append(_error_code("AUDIT_CALL_FAILED", ctx.result.error))
+    elif checks["tagnumber"]["status"] is None and _confirm_error(ctx):
+        errors.append(_error_code("TAG_CONFIRM_FAILED", _confirm_error(ctx)))
     if ctx.recapture is not None and checks["recapture"] and checks["recapture"]["status"] is None:
         failed = next((r.error for r in ctx.recapture.results if r.error), None)
         errors.append(_error_code("RECAPTURE_FAILED", failed))

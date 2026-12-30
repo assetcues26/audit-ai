@@ -1,7 +1,8 @@
 # audit-ai-singlecall
 
-FastAPI service that audits a physical asset with **one Gemini call**. It compares the photos taken when the
-asset was **tagged** with photos taken later at **audit**, and reports:
+FastAPI service that audits a physical asset with **one Gemini call** (plus one small call when a tag
+number was read but not scanned). It compares the photos taken when the asset was **tagged** with photos taken
+later at **audit**, and reports:
 
 - whether the tag number is the same
 - whether the tag has moved
@@ -18,7 +19,7 @@ The rules behind every verdict, and every message, are in [docs/AUDIT_LOGIC.md](
 
 ## Setup
 
-Run everything from this folder (`audit-ai-singlecall/`). Works with Python 3.10 or newer.
+Run everything from this folder (`audit-ai-singlecall/`). Works with Python 3.11 or newer.
 
 ```powershell
 python -m venv .venv
@@ -55,7 +56,8 @@ Keys are case-insensitive: `TaggingImages`, `taggingimages` and `tagging_images`
 any order, and the app does not need to say which photo is the tag. The request carries no flags, and any other
 key is ignored.
 
-**Size limits:** each photo at most 10 MB, and the whole request at most 25 MB.
+**Size limits:** each photo at most 10 MB and 55 megapixels (20 for other formats than JPEG), and the whole request
+at most 25 MB.
 
 **Postman, form-data:** add a key `TaggingImages` of type **File** for each tagging photo (repeat the key), do the
 same with `AuditImages`, and add the other fields as text keys.

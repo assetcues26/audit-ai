@@ -8,7 +8,8 @@
    RECAPTURE_DETECTION_ENABLED is on.
 3. Wait for zxing (at most BARCODE_SCAN_WAIT_SEC more, and at most BARCODE_SECOND_SCAN_WAIT_SEC for
    the second scan of enlarged photos), decide the tag number in code, optional
-   tag re-read.
+   tag re-read. A tag number that would pass but was not scanned is read again from the photos of
+   that time alone (services/tag_confirm.py).
 4. The verdict (code).
 5. Optional: Gemini writes the final message (GEMINI_FINAL_MESSAGE_ENABLED).
 6. Logs; the debug record when AUDIT_DEBUG_FILE_ENABLED is on.
@@ -23,7 +24,7 @@ import uuid
 from datetime import datetime
 
 from app.core import config
-from app.core.constants import PASS, SHOWS_TAG, SLOTS, TAGGING
+from app.core.constants import AUDIT, PASS, SHOWS_TAG, SLOTS, TAGGING
 from app.core.exceptions import AuditTimeout, RequestError
 from app.core.models import AuditRequest, photo_count_words
 from app.services.barcode_scan import scan_enlarged_photos, scan_photos
@@ -32,8 +33,9 @@ from app.services.image_hash import find_repeated_photos, find_reused_photos
 from app.services.image_prep import Photo, prepare_photo
 from app.services.recapture import check_recapture, reread_tag
 from app.services.single_call import run_audit_call
-from app.services.tag_logic import VISION, TagReading
-from app.services.verdict import AuditContext, build_response, decide_tags
+from app.services.tag_confirm import look_at_tag
+from app.services.tag_logic import VISION, TagReading, is_tag_like, numbers_match
+from app.services.verdict import AuditContext, build_response, decide_tags, drop_tag_answers
 from app.utils.debug_file import debug_path
 from app.utils.logging_utils import set_audit_log_id, step
 from app.utils.text import sanitize_output
@@ -90,6 +92,39 @@ async def _maybe_reread(ctx: AuditContext, timings: dict) -> list:
     ctx.tag_decision = decide_tags(ctx)
     logger.info(f"tag re-read: {ctx.tag_decision.detail}")
     return [result for result, _numbers in results]
+
+
+async def _confirm_tag_numbers(ctx: AuditContext, timings: dict) -> None:
+    """A tag number that Gemini read, and that was not scanned, passes only when it is read again from
+    the photos of that time alone (TAG_CONFIRM_ENABLED). Nothing is asked when both tags were scanned,
+    or when the tag number does not pass anyway.
+    """
+    decision = ctx.tag_decision
+    if not config.TAG_CONFIRM_ENABLED or decision is None or decision.status != PASS:
+        return
+    claimed = {TAGGING: decision.tagging, AUDIT: decision.audit}
+    slots = [
+        slot for slot in decision.vision_slots
+        if is_tag_like(claimed[slot])
+        and not any(numbers_match(claimed[slot], r.value, exact=False) for r in ctx.reread.get(slot, []))
+    ]
+    if not slots:
+        return
+    with step("tag_confirm", timings):
+        looks = await asyncio.gather(*(
+            look_at_tag(slot, [p for p in ctx.photos if p.slot == slot and p.sendable], claimed[slot])
+            for slot in slots
+        ))
+    for slot, look in zip(slots, looks):
+        ctx.looks[slot] = look
+        if look.result.ok and not look.confirmed:
+            drop_tag_answers(ctx, slot)
+        outcome = "confirmed" if look.confirmed else "NOT confirmed" if look.result.ok else "call failed"
+        logger.info(
+            f"tag confirm {slot}: {look.claimed} was read, not scanned. These photos alone: "
+            f"tag visible={look.visible} numbers={[r.value for r in look.readings]} -> {outcome}"
+        )
+    ctx.tag_decision = decide_tags(ctx)
 
 
 def _call_debug(result) -> dict | None:
@@ -251,6 +286,14 @@ async def _run_audit(req: AuditRequest, audit_id: str, usage: AuditUsage) -> tup
                 "readings": {slot: [f"{r.value} ({r.photo})" for r in reads] for slot, reads in ctx.reread.items()},
                 "calls": [_call_debug(r) for r in reread_results],
             },
+            "tag_confirm": [
+                {
+                    "slot": slot, "claimed": look.claimed, "tag_visible": look.visible,
+                    "numbers": [f"{r.value} ({r.photo})" for r in look.readings], "confirmed": look.confirmed,
+                    **(_call_debug(look.result) or {}),
+                }
+                for slot, look in ctx.looks.items()
+            ],
             "final_message": final_message,
             "decisions": decisions,
             "response": response,
@@ -265,7 +308,8 @@ async def _run_calls(
     req: AuditRequest, photos: list[Photo], timings: dict, recapture_on: bool
 ) -> tuple[AuditContext, list]:
     """Steps 1 to 3 when every time has a photo to send: zxing, the reused-photo and repeated-photo
-    checks, the audit call (with the recapture check), the tag number and the optional re-read.
+    checks, the audit call (with the recapture check), the tag number, the optional re-read and the
+    tag confirmation.
 
     Returns the context for the verdict, and the re-read calls for the debug file.
     """
@@ -321,4 +365,5 @@ async def _run_calls(
     )
     ctx.tag_decision = decide_tags(ctx)
     reread_results = await _maybe_reread(ctx, timings)
+    await _confirm_tag_numbers(ctx, timings)
     return ctx, reread_results

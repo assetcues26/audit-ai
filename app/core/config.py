@@ -123,6 +123,11 @@ BARCODE_SECOND_SCAN_WAIT_SEC = _float("BARCODE_SECOND_SCAN_WAIT_SEC", 1.0)
 # Time cap for the retry ladder of one audit (only when the ladder is on).
 BARCODE_LADDER_TIME_CAP_SEC = _float("BARCODE_LADDER_TIME_CAP_SEC", 10.0)
 
+# --- Tag confirmation -----------------------------------------------------------------------
+# A tag number that was read and not scanned passes only when one small Gemini call reads it again
+# from the photos of that time alone. false = such a number passes without that call.
+TAG_CONFIRM_ENABLED = _bool("TAG_CONFIRM_ENABLED", True)
+
 # --- Tag re-read ----------------------------------------------------------------------------
 TAG_REREAD_ENABLED = _bool("TAG_REREAD_ENABLED", False)
 
